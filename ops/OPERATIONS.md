@@ -399,6 +399,36 @@ dir, symlinks, no-download guard, augmented config, and tags). Defaults:
 missing (no downloads). Unlike `swap-to-demo.sh`, it never touches the stock
 production router - it assumes the host is cold.
 
+## Fleet launch (launch-fleet.sh, 2026-11-13)
+
+Owner direction (2026-11-13): the launch scripts had proliferated (bring-up,
+swap, restart-pool, restart-coordinator, plus the second router was a manual
+recipe) - **one launch script in ops for the actual launch of the whole
+fleet**, self-contained.
+
+`launch-fleet.sh` is that entry point. It owns the whole topology:
+
+| member | address | what it loads |
+|---|---|---|
+| coordinator | 127.0.0.1:8125 | pool_demo db (KEPT across launches; reset is a deliberate act: `run-demo.sh --stop --drop-db`) |
+| router1 | 0.0.0.0:8000 | swap-fleet.ini: 27B (Vulkan0) + Qwen-Drive-4B (Vulkan1) loaded; gemma present but `load-on-startup=0` (it contends Vulkan2 with router2) |
+| router2 | 127.0.0.1:8123 | second 27B copy on Vulkan2 (the recipe lives IN the script; state in `loop/demo/router2/`) |
+
+Behavior: idempotent (stops any running fleet first, recorded PIDs, both the
+`router2/` and legacy `second-router/` locations), no-download preflight,
+then verifies the fleet - both routers pool-connected, `pool-text-md` with
+**2** members + `meta.n_ctx=262144` (stock pi's context window),
+`pool-image-text-xs` with 1 member. `--status` / `--stop` cover the whole
+fleet; `--smoke` passes through to run-demo's smoke (pi turn + coordinator
+sizing pass). A launch result marker lands in `loop/demo/launch-<ts>.result`.
+
+Hardening from the 2026-11-13 restart fiasco (see the incident record):
+the stop phase verifies ALL THREE ports are actually free (the fiasco left
+the coordinator alive and the fresh stack died on "port 8125 already in
+use"); router2's recorded pid is sanity-checked against its cmdline before
+being trusted by `--stop`; router2's model children are captured before the
+kill so a forced KILL cannot orphan VRAM.
+
 ## Demo requirements (running list)
 
 - REQ-1: local demo proves the pool end-to-end on one host (run 6, 8/8 PASS).
@@ -581,3 +611,147 @@ The D-K5 gate stands independently: it turns "the link is slow for
 whatever reason" from a 13s race into a 5min bounded wait, and it makes
 a dead coordinator a loud, fast failure instead of a half-pooled
 router.
+
+## Fleet change 2026-11-12 (gemma evicted, second 27B on Vulkan2)
+
+Owner decision after observing gemma serve pool turns badly (looping,
+wrong path) and the pi 1.5.2 TUI "Unload model?" action hanging forever.
+
+- **gemma evicted**: its child process (recorded pid 2586057) was
+  terminated directly; router1 reported it `unloaded` and the
+  coordinator dropped it from pool-text-md. No router restart; other
+  models untouched.
+- **second 27B copy on Vulkan2 (R9700)**: brought up as a SEPARATE
+  router (no surgery on the running router, no restart):
+  `loop/demo/second-router/` (state.json holds the recorded pid;
+  preset: same params as the fleet 27B, device Vulkan2, tag
+  pool-text-md, port 8123, same coordinator). pool-text-md is now
+  two 27B copies (one per router); the coordinator dispatches across
+  routers, so a busy router1 27B no longer blocks the class.
+- **Why a second router instead of a second model entry on router1**:
+  adding a model entry requires a router config change + restart
+  (severs every session on :8000). A second router is additive:
+  handshake -> capacity -> class grows. Teardown: terminate the
+  recorded pid in second-router/state.json (then its child via
+  ps --ppid); the class shrinks back automatically.
+
+### pi 1.5.2 TUI "Unload model?" hangs on pool members (diagnosis)
+
+pi's TUI action is `unloadAndWait`: POST `/models/unload`, then poll
+`/v1/models` every 100 ms until the entry is gone or
+`status.value === "unloaded"`. Our D-F1 semantics make an unload on a
+pool member an EXCLUSION MARK: the model stays loaded and reports
+`status: "excluded"` forever -> pi polls forever (no error, prompt
+never closes). The mark itself is also NOT consulted by the
+router's local-first dispatch (only the coordinator's candidate
+query skips it), so on a single-router fleet the mark changes almost
+nothing locally - gemma kept receiving requests after being marked.
+Open decision for the owner: (a) make `/models/unload` a REAL unload
+for pool members (terminate the child; pi's TUI then works natively,
+and "load" re-spawns the child) or (b) keep the mark and accept the
+TUI mismatch.
+
+## Unload semantics change 2026-11-12 (D-F1 amended, owner decision)
+
+- `/models/unload` on a pool member = REAL unload on that router only
+  (child terminated; capacity event drops the member; NO cross-router
+  dispatch). pi 1.5.2's TUI "Unload model?" now works natively: it
+  polls for `status: "unloaded"` and the prompt closes. `/models/load`
+  re-spawns the child.
+- `/models/unload` on a class tag (`pool-*`) = no-op answering success
+  (was a 400). TUI closes only if the class has no members (the entry
+  disappears); with members present it stays open - accepted ("if
+  possible").
+- The D-F1 mark machinery (exclusion_update, coordinator `exclusions`,
+  catalog "excluded" status) remains in the code for cross-router soft
+  exclusion but is no longer triggered by any endpoint.
+- Tests: `test_unload_pool_member_real_unload`,
+  `test_unload_class_tag_noop` (21/21 green).
+- DEPLOY NOTE: the change is in the fork binary (both trees rebuilt:
+  build/ + build-vulkan/). The running routers (router1 :8000, router2
+  :8123) still run the old binary. Applying it requires restarting the
+  routers. **router1's current config still lists gemma with
+  load-on-startup=1** - a plain restart would bring gemma back; update
+  the config (drop the gemma section, or re-evict after) before
+  restarting router1.
+
+## Known issues (2026-11-12)
+
+### KI-1: D-G2 service timeout (5 min) drops legitimately long jobs
+
+Job `26aa458e` (2026-11-12, a 171k-token turn from a pi session on
+pool-text-md): origin router1 was busy, so the job queued; router1's
+own offer rejected (no_slot); router2 accepted. Router2's child needed
+**560 s just for prompt eval** (185981 tokens at 331.9 tok/s on the
+R9700/Vulkan2 - slower than the NVIDIA card's ~2 ms/token). The
+coordinator's D-G2 running cap (5 min from body pull) fired MID
+PROMPT EVAL: the job was declared `failed other (service timeout
+after 5m0s (D-G2))`, the relay state was torn down, and router2's
+response push then got **404** while its error event got **409**.
+The cap must be prompt-scaled (est_prompt x per-token budget) and/or
+extended by response activity, and/or raised well above 5 min.
+Evidence: coordinator.log lines for the job ("running cap hit",
+"service timeout"), second-router/router.log 188+194,
+coordinator.log 261-263.
+
+**FIXED (2026-11-12, deployed the same day)**: the running cap is now
+prompt-scaled AND activity-extended (D-G2 amended): base 5 min (still
+`POOL_RUNNING_CAP_MS`) + 4 ms per estimated prompt token, scale capped
+at 262144 tokens (image-heavy bodies - est = raw bytes/4 - cannot
+inflate it without bound); every relayed response line extends the
+deadline by the same amount, so a long generation is never mistaken
+for a dead push. A genuinely dead push (no lines, eval budget spent)
+still fails with the same clean `other` terminal error. The incident
+job's profile (171861 est tokens, silent) now gets ~67 min of eval
+budget. Coordinator: `internal/dispatch` (jobState.DeadlineAt/
+LastActivity, `runningCapFor`, `opExtendRunning`, sweep) +
+`internal/server/jobs.go` (push loop calls `ExtendRunning` per line).
+Verified: `TestRunningCapFor` (4 cases) +
+`TestE2E_RunningCapPromptScaled` (3.72 s) +
+`TestE2E_RunningCapActivityExtends` (2.44 s) + full suite green
+(server 175 s). `est_prompt` is the router's raw-body-bytes/4 estimate
+sent in the intake payload - a router-side computation, not a setting.
+
+### KI-2: job failure does not terminate the client stream cleanly
+
+Two symptoms observed in pi (both pool-text-md):
+- `Error: Connection error.: other side closed (UND_ERR_SOCKET)`
+  (agent session, job 26aa458e - the socket was closed raw)
+- `Error: Error reading response: malformed server-sent event JSON.`
+  (pi UI - a bad final line reached the stream reader)
+When the coordinator declares a queued/running job failed, the ORIGIN
+router must end the client's HTTP response cleanly: pre-first-token a
+plain 5xx JSON error; mid-stream a final error data line + `data:
+[DONE]` before close. Never a raw close. (This is what turns a KI-1
+timeout into a confusing client-side error instead of a retryable
+one.)
+
+Both were on the pool queue path (router2 serving, router1 relaying),
+i.e. the new cross-router relay. Fix order: KI-1 first (fewer
+timeouts), KI-2 second (clean teardowns). Related: the 503 wall from
+concrete-model sessions (fixed by using pool-text-md), psql-per-query
+coordinator (top post-test task).
+
+**ROOT CAUSE FOUND AND FIXED (2026-11-12)**: it was not a rare
+tear-down edge case - the relay framing was broken on EVERY
+cross-router stream. pi's SSE decoder (OpenAI SDK `SSEDecoder`) ends an
+event only on a BLANK line; multiple `data:` lines without blank lines
+between them join into ONE event whose data is the lines joined by
+`\n`, and `JSON.parse` of that throws exactly `Error reading response:
+malformed server-sent event JSON.`. The origin relay
+(`sse_feed_response`) wrote each child line with a single `\n` - no
+blank line - so a whole relayed stream was one unparseable event (pi
+only threw at stream end / socket close - hence the companion
+UND_ERR_SOCKET). The LOCAL path never showed the bug because it is a
+raw byte-transparent proxy that keeps the child's own `\n\n` framing.
+Deterministic repro: a faithful transcription of pi's SSEDecoder
+parses the direct framing (`data: X\n\n`) fine and throws the exact
+error on the relay framing (`data: X\n` per line). Fix: fork
+`ecae95fc8` - `sse_feed_response` and the interrupted-terminal renderer
+now emit each `data:` line with its terminating blank line (matching
+the child's own framing); the client keep-alive comment already had
+one. Verified: `test_relay_sse_framing_blank_lines` (asserts blank line
+after every data line, `data: [DONE]\n\n` terminator, and that a
+pi-decoder transcription parses every event as JSON) + suite 22/22
+(145 s). Deploy = router restart (the origin side carries the fix);
+the running routers are pre-fix until then.
