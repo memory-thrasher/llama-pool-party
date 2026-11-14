@@ -260,13 +260,15 @@ on conflict (id) do update set
   owner_id = excluded.owner_id,
   router_name = coalesce(excluded.router_name, routers.router_name),
   software = coalesce(excluded.software, routers.software),
-  last_seen_at = excluded.last_seen_at`,
+  last_seen_at = excluded.last_seen_at,
+  deleted_at = null`,
 		pooldb.UUID(rid), pooldb.UUID(userID), pooldb.S(name), pooldb.S(software))); err != nil {
 		s.logf("events: routers upsert: %v", err)
 	}
 	s.rebuildModels(r, rid, models)
 	return true
 }
+
 // rebuildModels replaces the router's router_models rows (full list, D-D2)
 // and rebuilds its class_members rows (D-C1 advertisement basis).
 func (s *Server) rebuildModels(r *http.Request, routerID string, models []poolproto.ModelEntry) {
@@ -282,8 +284,8 @@ func (s *Server) rebuildModels(r *http.Request, routerID string, models []poolpr
 	tags = excluded.tags, n_ctx = excluded.n_ctx, n_embd = excluded.n_embd,
 	n_slots = excluded.n_slots, busy_slots = excluded.busy_slots,
 	status = excluded.status, vram_mb = excluded.vram_mb, updated_at = excluded.updated_at`,
-		pooldb.UUID(rid), pooldb.S(m.ModelID), textArrayLiteral(m.Tags), m.NCtx, m.NEmbD, m.NSlots, m.BusySlots,
-		pooldb.S(m.Status), vramLiteral(m.VramMB))
+			pooldb.UUID(rid), pooldb.S(m.ModelID), textArrayLiteral(m.Tags), m.NCtx, m.NEmbD, m.NSlots, m.BusySlots,
+			pooldb.S(m.Status), vramLiteral(m.VramMB))
 		if err := s.db.Exec(r.Context(), stmt); err != nil {
 			s.logf("events: router_models upsert for %s: %v", rid, err)
 		}
@@ -303,6 +305,7 @@ func (s *Server) rebuildModels(r *http.Request, routerID string, models []poolpr
 			if !isSafeTag(tag) {
 				continue
 			}
+			s.ensureClassRow(r, tag)
 			stmt := fmt.Sprintf(`
 insert into class_members (class_id, router_id, model_id)
 select %s, %s, %s
@@ -335,6 +338,63 @@ func vramLiteral(n *int) string {
 }
 
 // isSafeTag rejects tag values that could break the SQL or the class id space.
+// ensureClassRow upserts the class catalog row for tag when missing, so a
+// capability class the group adopts (e.g. pool-image-text-xs) advertises
+// without a coordinator redeploy (D-B2); class_members inserts are gated on
+// the row existing.
+func (s *Server) ensureClassRow(r *http.Request, tag string) {
+	n, err := s.db.FirstBool(r.Context(), fmt.Sprintf("select 1 from classes where id = %s", pooldb.S(tag)))
+	if err == nil && n {
+		return
+	}
+	bucket, capability, minP, maxP := classParamsFromTag(tag)
+	bucketLit, minLit, maxLit := "NULL", "NULL", "NULL"
+	if bucket != "" {
+		bucketLit = pooldb.S(bucket)
+	}
+	if minP > 0 {
+		minLit = fmt.Sprintf("%d", minP)
+	}
+	if maxP > 0 {
+		maxLit = fmt.Sprintf("%d", maxP)
+	}
+	if err := s.db.Exec(r.Context(), fmt.Sprintf(
+		"insert into classes (id, kind, size_bucket, capability, min_params, max_params) values (%s, 'capability', %s, %s, %s, %s) on conflict (id) do nothing",
+		pooldb.S(tag), bucketLit, pooldb.S(capability), minLit, maxLit)); err != nil {
+		s.logf("events: class ensure for %s: %v", tag, err)
+	}
+}
+
+// classParamsFromTag derives catalog columns from a pool-* tag: pool-text-md
+// -> (md, "text"), pool-image-text-xs -> (xs, "image-text"). An unrecognized
+// size suffix leaves the bucket and bounds null.
+func classParamsFromTag(tag string) (bucket, capability string, minP, maxP int64) {
+	s := strings.TrimPrefix(tag, "pool-")
+	type band struct {
+		suf      string
+		min, max int64
+	}
+	bands := []band{
+		{"-2xl", 1_500_000_000_000, 0},
+		{"-xl", 250_000_000_000, 1_500_000_000_000},
+		{"-lg", 60_000_000_000, 250_000_000_000},
+		{"-md", 25_000_000_000, 60_000_000_000},
+		{"-sm", 10_000_000_000, 25_000_000_000},
+		{"-xs", 0, 10_000_000_000},
+	}
+	for _, b := range bands {
+		if strings.HasSuffix(s, b.suf) {
+			cap := strings.TrimSuffix(s, b.suf)
+			cap = strings.TrimSuffix(cap, "-")
+			if cap == "" {
+				cap = "text"
+			}
+			return strings.TrimPrefix(b.suf, "-"), cap, b.min, b.max
+		}
+	}
+	return "", s, 0, 0
+}
+
 func isSafeTag(tag string) bool {
 	if tag == "" || len(tag) > 128 {
 		return false

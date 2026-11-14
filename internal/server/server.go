@@ -180,6 +180,21 @@ func (s *Server) Run(ctx context.Context, addr string) error {
 		s.logf("dispatch: startup reload: %d resumed, %d coordinator_restart", resumed, failed)
 	}
 
+	// Fleet restarts leave the prior fleet's routers behind in the database;
+	// their class membership rows inflate the advertised member counts. A live
+	// router always re-registers within seconds of the coordinator coming up
+	// (D-K5 gate), so anything unseen for 5 minutes at startup+90s is stale.
+	go func() {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(90 * time.Second):
+		}
+		if err := s.db.Exec(ctx, "update routers set deleted_at = now() where deleted_at is null and last_seen_at < now() - interval '300 seconds'"); err != nil {
+			s.logf("gc: stale router sweep: %v", err)
+		}
+	}()
+
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return fmt.Errorf("server listen %s: %w", addr, err)

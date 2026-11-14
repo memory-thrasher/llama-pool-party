@@ -233,3 +233,9 @@ values
     ('pool-text-xl', 'size', 'xl',  'text', 250_000_000_000, 1_500_000_000_000),
     ('pool-text-2xl', 'size', '2xl', 'text', 1_500_000_000_000, null)
 on conflict (id) do nothing;
+
+-- Capability classes the group uses (D-B2). Unknown pool-* tags seen in
+-- capacity events are also curated at runtime (ensureClassRow).
+insert into classes (id, kind, size_bucket, capability, min_params, max_params)
+values ('pool-image-text-xs', 'capability', 'xs', 'image-text', null, 10_000_000_000)
+on conflict (id) do nothing;
