@@ -399,6 +399,65 @@ dir, symlinks, no-download guard, augmented config, and tags). Defaults:
 missing (no downloads). Unlike `swap-to-demo.sh`, it never touches the stock
 production router - it assumes the host is cold.
 
+## Evicting a GPU (the 3090 Ti, 2026-11-13)
+
+The 3090 Ti is **Vulkan0** (banked mapping: Vulkan0=3090Ti, Vulkan1=1080,
+Vulkan2=R9700). In the current fleet it holds router1's 27B. Evicting the GPU
+= unloading that one copy:
+
+```bash
+# evict
+curl -s -X POST http://127.0.0.1:8000/models/unload \
+  -H "Authorization: Bearer admin" -d '{"model": "Qwen3.8-27B-Q4_K_M"}'
+# restore (~30-50 s load)
+curl -s -X POST http://127.0.0.1:8000/models/load \
+  -H "Authorization: Bearer admin" -d '{"model": "Qwen3.8-27B-Q4_K_M"}'
+```
+
+Effect: `pool-text-md` drops to 1 member (router2's copy on the R9700 keeps
+serving, ~29-31 t/s instead of ~58); Qwen-Drive-4B (1080) untouched; no
+auto-reload of the pool class (router1 stops advertising it while unloaded).
+
+**Root cause of "unload returned success but VRAM stayed high" (2026-11-13):**
+it was NOT an in-flight chat turn (the sessions had been quiet for hours -
+verified in the logs). It was the **monitor-llama.py dashboard**: it polls
+`GET /slots?model=<name>` every 2 s for every model it sees loaded, and the
+router's **autoload** (`models_autoload`, default ON, stock behavior) loads an
+unloaded model on ANY request naming it - GET included. The dashboard's
+`/slots?model=27B` request (sent on a stale "loaded" snapshot from its `/models`
+fetch) landed ~0.3 s after the unload completed and auto-loaded the model.
+The retry worked because the dashboard only polls `/slots` for models its
+`/models` snapshot shows as loaded - after a clean unload it skips the model
+and the eviction holds.
+
+Reliable procedure with the current (autoload-ON) config:
+
+1. Stop the monitor dashboard (close its pane) - it is the only active
+   auto-load trigger in the fleet (pool traffic never touches an unloaded
+   model; concrete-model sessions would also trigger it, but all sessions run
+   pool classes per the standing directive).
+2. Run the unload.
+3. Verify (this one-liner; the earlier `grep -A1` variant was broken):
+
+```bash
+curl -s http://127.0.0.1:8000/models | python3 -c "
+import json,sys
+for m in json.load(sys.stdin)['data']:
+    if m['id'].startswith('pool-'): continue
+    print(f\"{m['id']:35s} {m['status']['value']}\")"
+```
+
+4. Restart the monitor - it skips unloaded models, so it is safe after.
+
+Structural fix (proposed, owner decision): launch the fleet routers with
+`--no-models-autoload` (run-demo.sh already carries the `--no-autoload` flag;
+verified in code that the pool enqueue path is a separate code path and
+unaffected). Then an unloaded model stays unloaded until explicit
+`/models/load` - deterministic eviction, and consistent with the pool design
+principle "no automatic model loading unless explicitly requested". Cost:
+concrete-model requests to an unloaded model get a clean 400 instead of
+auto-loading.
+
 ## Fleet launch (launch-fleet.sh, 2026-11-13)
 
 Owner direction (2026-11-13): the launch scripts had proliferated (bring-up,
@@ -755,3 +814,53 @@ after every data line, `data: [DONE]\n\n` terminator, and that a
 pi-decoder transcription parses every event as JSON) + suite 22/22
 (145 s). Deploy = router restart (the origin side carries the fix);
 the running routers are pre-fix until then.
+
+## Fleet launch verification "false positive" - real findings (2026-11-14)
+
+`launch-fleet.sh` reported
+`pool-text-md-members=3(want 2) pool-image-text-xs-members=0(want 1)`
+right after a launch. The fleet was functionally healthy (both classes
+served live), so the alarm was partly a false positive - but the
+investigation found three real, now-fixed bugs:
+
+1. **The image class never advertised through the pool.** The class
+   catalog (`classes` table) seeded only the six `pool-text-*` size
+   classes; `pool-image-text-xs` (a D-B2 capability class) was never in
+   it, and the class_members insert is gated on
+   `exists (select 1 from classes ...)`. So the 4B's membership insert
+   was a silent no-op. Local-first serving still worked (the addressed
+   router serves a locally loaded 4B directly), which is why the class
+   "worked" in the demo while cross-router serving of it was impossible
+   and the coordinator listed no such class.
+2. **Ghost rows across fleet restarts.** The retained DB kept the prior
+   fleet's router rows (e.g. the previous second router), so
+   `pool-text-md` advertised 3 members (2 live + 1 dead). Dispatch was
+   unaffected (candidates are filtered by live connectivity), but the
+   count and the verify's exact `= 2` check were wrong.
+3. **Duplicate router name.** Both routers defaulted to the machine
+   hostname; the coordinator's partial unique index
+   `(owner_id, router_name) where deleted_at is null` made the second
+   router's handshake upsert fail (logged duplicate key, harmless in
+   practice because the capacity fallback created the row under a
+   generated name).
+
+Fixes (committed 2026-11-14):
+- Coordinator `b466ec9`: seeds `pool-image-text-xs` in the schema;
+  auto-curates any other `pool-*` tag seen in capacity events
+  (`ensureClassRow` + `classParamsFromTag`, unit-tested); startup GC
+  (startup+90s) soft-deletes routers unseen for 5 minutes; the router
+  upsert now clears `deleted_at` (resurrection on re-register).
+- Fork `5d6abe79f`: default router name is
+  `hostname-<router-id8>`, unique per router.
+- `launch-fleet.sh`: verify uses `>= 2` / `>= 1` (a stale row can only
+  add, never subtract) with the existing poll window.
+
+Immediate unblock (no restart needed) was done by hand against
+`pool_demo`: inserted the catalog row + the 4B class_members row, and
+soft-deleted the ghost router. After the next `launch-fleet.sh`
+(coordinator restart) all of this is automatic.
+
+Verify (live, after unblock): `/pool/classes` shows
+`pool-text-md member_count=2 ctx=262144` and
+`pool-image-text-xs member_count=1 ctx=32768`; a
+`pool-image-text-xs` chat request answers in ~0.6 s.

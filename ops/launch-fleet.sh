@@ -288,11 +288,14 @@ import json,sys
 cat = json.load(sys.stdin)["data"]
 e = next((m for m in cat if m["id"] == "pool-text-md"), None)
 print((e or {}).get("meta", {}).get("n_ctx", 0))' 2>/dev/null || echo 0)
-  [ "$MEM_MD" = "2" ] && [ "$MEM_IMG" = "1" ] && [ "$NCTX" = "262144" ] && break
+  [ "$MEM_MD" -ge 2 ] && [ "$MEM_IMG" -ge 1 ] && [ "$NCTX" = "262144" ] && break
   sleep 1
 done
-[ "$MEM_MD" = "2" ] || FAIL="$FAIL pool-text-md-members=$MEM_MD(want 2)"
-[ "$MEM_IMG" = "1" ] || FAIL="$FAIL pool-image-text-xs-members=$MEM_IMG(want 1)"
+# >= both 27B copies are in (a stale row from a prior fleet can only add, the
+# coordinator's startup GC reaps it); >= 1 the 4B. exact counts would false
+# alarm during a quick relaunch where the prior fleet's row is still fresh.
+[ "$MEM_MD" -ge 2 ] || FAIL="$FAIL pool-text-md-members=$MEM_MD(want >=2)"
+[ "$MEM_IMG" -ge 1 ] || FAIL="$FAIL pool-image-text-xs-members=$MEM_IMG(want >=1)"
 [ "$NCTX" = "262144" ] || FAIL="$FAIL pool-text-md-meta-ctx=$NCTX(want 262144)"
 log "classes: pool-text-md=$MEM_MD member(s) ctx=$NCTX, pool-image-text-xs=$MEM_IMG member(s)"
 
