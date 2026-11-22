@@ -135,7 +135,8 @@ func TestApplyTwiceScratchDB(t *testing.T) {
 			t.Fatalf("count for %q = %v, want %q", query, rows, want)
 		}
 	}
-	checkCount("select count(*) from classes", "6")
+	// 6 size buckets + 1 capability class (pool-image-text-xs, D-B2)
+	checkCount("select count(*) from classes", "7")
 	checkCount("select count(*) from user_tokens", "1")
 	checkCount("select count(*) from users where email = 'admin'", "1")
 	// 5. WS-08: the D-E6 continuity metrics columns exist on records.

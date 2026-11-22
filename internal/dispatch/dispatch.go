@@ -1005,12 +1005,21 @@ func (d *Dispatcher) offerNext(j *jobState) {
 			j.CandidateIdx++
 			continue
 		}
+		// Commit the offered row before the offer reaches the router: the
+		// accept handler reads serving_router_id from queue_jobs, and an
+		// accept that outruns the UPDATE 409s as a stale event. A local
+		// router accepts inside the commit window; psql-era spawn latency
+		// had hidden the ordering.
+		if err := d.persistStatus(j, stOffered); err != nil {
+			d.logf("dispatch: offer persist failed job %s: %v; trying next", short(j.JobID), err)
+			j.CandidateIdx++
+			continue
+		}
 		if !d.hub.SendEvent(c.routerID, data) {
 			d.logf("dispatch: candidate %s not reachable; trying next", short(c.routerID))
 			j.CandidateIdx++
 			continue
 		}
-		d.persistStatus(j, stOffered)
 		// D-E6: record the continuity outcome now that the first offer is
 		// actually delivered. A job that stays parked (never a first offer)
 		// keeps its decision for the terminal moment (decideContTerminal),
@@ -1669,7 +1678,7 @@ func (d *Dispatcher) contEvicted(op dispatchOp, errOut chan error) {
 // persistStatus writes the in-memory status back to queue_jobs.
 // serving_router_id is kept while set (offered and running both carry it;
 // park/fail clear j.ServingRouterID first so terminal/pending rows go NULL).
-func (d *Dispatcher) persistStatus(j *jobState, status string) {
+func (d *Dispatcher) persistStatus(j *jobState, status string) error {
 	serving := "NULL"
 	if j.ServingRouterID != "" {
 		serving = pooldb.UUID(j.ServingRouterID)
@@ -1683,7 +1692,9 @@ update queue_jobs set status = %s, serving_router_id = %s, accepted_at = %s, upd
 where id = %s`, pooldb.S(status), serving, accepted, pooldb.UUID(j.JobID))
 	if err := d.db.Exec(context.Background(), stmt); err != nil {
 		d.logf("dispatch: persistStatus %s job %s: %v", status, j.JobID, err)
+		return err
 	}
+	return nil
 }
 
 func convKeyPtr(s string) *string {

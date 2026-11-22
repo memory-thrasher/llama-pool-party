@@ -1,14 +1,10 @@
 // Package schema applies the coordinator's postgres schema (v1) idempotently.
 //
-// The coordinator is stdlib-only by design (no external Go Postgres driver), so
-// Apply shells out to the psql(1) client. The DSN is a libpq-style
-// keyword/value conninfo string, passed to psql as the database argument:
-//
-//	Apply(ctx, "user=sid dbname=pool_dev_scratch")
-//
-// The schema v1 script lives in this package and is embedded at build time
-// (go:embed cannot reach outside the package), so Apply reads no file at
-// runtime and no build-host path is baked into the binary.
+// The DSN is a libpq-style keyword/value conninfo string (e.g. "user=sid
+// dbname=pool_dev_scratch"), handed straight to the pgx driver. The schema v1
+// script lives in this package and is embedded at build time (go:embed cannot
+// reach outside the package), so Apply reads no file at runtime and no
+// build-host path is baked into the binary.
 package schema
 
 import (
@@ -16,19 +12,17 @@ import (
 	_ "embed"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+
+	"pool-coordinator/internal/pooldb"
 )
 
 // schemaSQL is the schema v1 script, embedded at build time.
 //
 //go:embed 0001_init.sql
 var schemaSQL []byte
-
-// psqlPath returns the psql binary, overridable for tests.
-var psqlPath = "psql"
 
 // sourceFile returns the absolute path of the file containing this call's
 // package, used to locate sibling SQL scripts without build tags.
@@ -71,51 +65,22 @@ func ApplySQL(ctx context.Context, dsn, sqlStr string) error {
 	if strings.TrimSpace(sqlStr) == "" {
 		return fmt.Errorf("schema: empty SQL")
 	}
-	cmd := exec.CommandContext(ctx, psqlPath,
-		"-v", "ON_ERROR_STOP=1",
-		"-q", "-X",
-		"-d", dsn,
-		"-c", sqlStr,
-	)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("schema Apply: psql failed: %v\n%s", err, strings.TrimSpace(string(out)))
-	}
-	return nil
+	db := pooldb.New(dsn)
+	defer db.Close()
+	return db.ExecMulti(ctx, sqlStr)
 }
 
 // psqlExec runs a single statement against dsn.
 func psqlExec(ctx context.Context, dsn, statement string) error {
-	cmd := exec.CommandContext(ctx, psqlPath,
-		"-v", "ON_ERROR_STOP=1",
-		"-q", "-X",
-		"-d", dsn,
-		"-c", statement,
-	)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("psql exec: %v: %s", err, strings.TrimSpace(string(out)))
-	}
-	return nil
+	db := pooldb.New(dsn)
+	defer db.Close()
+	return db.Exec(ctx, statement)
 }
 
-// psqlQuery runs a query against dsn and returns the concatenated rows
-// (each row's columns joined with ',').
+// psqlQuery runs a query against dsn and returns the rows (each row's columns
+// joined with ',').
 func psqlQuery(ctx context.Context, dsn, query string) ([]string, error) {
-	cmd := exec.CommandContext(ctx, psqlPath,
-		"-At", "-F,", "-q", "-X",
-		"-d", dsn,
-		"-c", query,
-	)
-	out, err := cmd.Output()
-	if err != nil {
-		return nil, fmt.Errorf("psql query: %v", err)
-	}
-	var rows []string
-	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-		if line != "" {
-			rows = append(rows, line)
-		}
-	}
-	return rows, nil
+	db := pooldb.New(dsn)
+	defer db.Close()
+	return db.Query(ctx, query)
 }

@@ -234,7 +234,14 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		p.close()
 	}
 	s.pipesMu.Unlock()
-	return s.disp.Stop(ctx)
+	err := s.disp.Stop(ctx)
+	// Release the postgres pool last: while the dispatcher runs it may still
+	// touch the database, and an open pool keeps backends attached to the
+	// database, which blocks "drop database" in test teardown.
+	if s.db != nil {
+		s.db.Close()
+	}
+	return err
 }
 
 // logf writes one line to the server's log sink.
