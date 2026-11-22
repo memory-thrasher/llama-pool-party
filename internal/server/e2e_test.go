@@ -521,6 +521,32 @@ func TestE2E_Classes_AdvertisedCtx(t *testing.T) {
 	if got["advertised_ctx"].(float64) != 131072 {
 		t.Fatalf("advertised_ctx = %v, want 131072", got["advertised_ctx"])
 	}
+	// capacity report: both members free (busy_slots=0, n_slots=1)
+	if got["available"].(float64) != 2 || got["idle"].(float64) != 2 || got["serving"].(float64) != 0 || got["queued"].(float64) != 0 {
+		t.Fatalf("capacity fields = (avail %v, idle %v, serving %v, queued %v), want (2 2 0 0)",
+			got["available"], got["idle"], got["serving"], got["queued"])
+	}
+
+	// occupy frA's slot: it leaves available+idle and enters serving
+	must(t, frA.PostCapacity(ctx, []poolproto.ModelEntry{{
+		ModelID: "md-a", Tags: []string{"pool-text-md"}, NCtx: 32768,
+		NSlots: 1, BusySlots: 1, Status: poolproto.ModelLoaded,
+	}}))
+	res2, err := frA.doGet(ctx, "/pool/classes")
+	must(t, err)
+	defer res2.Body.Close()
+	var env2 struct {
+		Classes []map[string]any `json:"classes"`
+	}
+	must(t, json.NewDecoder(res2.Body).Decode(&env2))
+	for _, c := range env2.Classes {
+		if c["tag"] == "pool-text-md" {
+			if c["available"].(float64) != 1 || c["idle"].(float64) != 1 || c["serving"].(float64) != 1 {
+				t.Fatalf("after busy: (avail %v, idle %v, serving %v), want (1 1 1)",
+					c["available"], c["idle"], c["serving"])
+			}
+		}
+	}
 }
 
 // TestE2E_AntiMemory_BodyNeverLogged: request/response bodies must never reach

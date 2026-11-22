@@ -39,6 +39,26 @@
             "description": "Largest member context in the class.",
             "type": "integer",
             "minimum": 1
+          },
+          "available": {
+            "description": "Additive (post-2026-11-21). Loaded members with a free slot right now (busy_slots < n_slots, the dispatch candidate-selection predicate). Omitted by pre-capability coordinators; consumers must treat absence as unknown, not zero.",
+            "type": "integer",
+            "minimum": 0
+          },
+          "idle": {
+            "description": "Additive (post-2026-11-21). Loaded members with no busy slots.",
+            "type": "integer",
+            "minimum": 0
+          },
+          "serving": {
+            "description": "Additive (post-2026-11-21). member_count - idle.",
+            "type": "integer",
+            "minimum": 0
+          },
+          "queued": {
+            "description": "Additive (post-2026-11-21). pending + offered jobs waiting for the class.",
+            "type": "integer",
+            "minimum": 0
           }
         },
         "additionalProperties": false,

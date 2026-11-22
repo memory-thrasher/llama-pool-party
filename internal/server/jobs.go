@@ -509,7 +509,7 @@ func (s *Server) handleClasses(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rows, err := s.db.Query(r.Context(), `
-select cm.class_id, rm.n_ctx
+select cm.class_id, rm.n_ctx, rm.busy_slots, rm.n_slots
 from class_members cm
 join router_models rm on rm.router_id = cm.router_id and rm.model_id = cm.model_id
 join routers r on r.id = cm.router_id and r.deleted_at is null
@@ -519,21 +519,47 @@ order by cm.class_id, rm.n_ctx`)
 		http.Error(w, "classes query: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
+	// queued jobs per class (pending + offered), for the capacity report
+	queued := map[string]int{}
+	qrows, err := s.db.Query(r.Context(), `
+select class_id, count(*) from queue_jobs
+where status in ('pending','offered') group by class_id`)
+	if err != nil {
+		http.Error(w, "classes query: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	for _, row := range qrows {
+		f := strings.Split(row, ",")
+		if len(f) < 2 {
+			continue
+		}
+		var n int
+		if _, err := fmt.Sscanf(f[1], "%d", &n); err == nil {
+			queued[f[0]] = n
+		}
+	}
 	// Aggregate per class.
 	type agg struct {
 		count, min, max, sum, sumsq int
+		available, idle int
 	}
 	classes := map[string]*agg{}
 	var order []string
 	for _, row := range rows {
 		f := strings.Split(row, ",")
-		if len(f) < 2 {
+		if len(f) < 4 {
 			continue
 		}
 		tag := f[0]
-		var n int
+		var n, busy, slots int
 		if _, err := fmt.Sscanf(f[1], "%d", &n); err != nil {
 			continue
+		}
+		if _, err := fmt.Sscanf(f[2], "%d", &busy); err != nil {
+			busy = 0
+		}
+		if _, err := fmt.Sscanf(f[3], "%d", &slots); err != nil {
+			slots = 1
 		}
 		a, ok := classes[tag]
 		if !ok {
@@ -550,6 +576,15 @@ order by cm.class_id, rm.n_ctx`)
 		if n > a.max {
 			a.max = n
 		}
+		// slot availability of this member: the same free-slot predicate the
+		// dispatch candidate selection uses; busy_slots counts ALL occupancy
+		// (pool and concrete traffic alike), so the numbers stay honest
+		if busy < slots {
+			a.available++
+		}
+		if busy == 0 {
+			a.idle++
+		}
 	}
 	sort.Slice(order, func(i, j int) bool { return order[i] < order[j] })
 	out := []map[string]any{}
@@ -565,9 +600,14 @@ order by cm.class_id, rm.n_ctx`)
 		if advertised > a.max {
 			advertised = a.max
 		}
+		q := queued[tag]
 		out = append(out, map[string]any{
 			"tag": tag, "member_count": a.count,
 			"min_ctx": a.min, "max_ctx": a.max, "advertised_ctx": advertised,
+			"available": a.available,
+			"idle": a.idle,
+			"serving": a.count - a.idle,
+			"queued": q,
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"protocol": 1, "classes": out})

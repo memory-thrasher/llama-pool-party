@@ -385,6 +385,16 @@ Class entry:
 | `advertised_ctx` | int ≥ 1 | `min(average + std_dev, max)` across loaded members (D-C3); a coordinator config option selects `max` instead |
 | `min_ctx` | int ≥ 1 | smallest member context in the class |
 | `max_ctx` | int ≥ 1 | largest member context in the class |
+| `available` | int ≥ 0 | loaded members with a free slot right now (`busy_slots < n_slots`, the dispatch candidate-selection predicate); `busy_slots` counts ALL occupancy (pool and concrete traffic), so this stays honest under mixed use |
+| `idle` | int ≥ 0 | loaded members with no busy slots |
+| `serving` | int ≥ 0 | `member_count - idle` |
+| `queued` | int ≥ 0 | pending + offered jobs waiting for the class |
+
+The capacity fields (`available`/`idle`/`serving`/`queued`) are additive:
+a pre-capability coordinator omits them, and consumers must treat absence as
+"unknown", not zero. The router does not use them (it keeps pulling for
+`member_count`/ctx); they exist for the capacity report (harnesses, the MCP
+server in `mcp/pool-mcp/`).
 
 Router-side use:
 

@@ -815,6 +815,73 @@ pi-decoder transcription parses every event as JSON) + suite 22/22
 (145 s). Deploy = router restart (the origin side carries the fix);
 the running routers are pre-fix until then.
 
+### KI-3: image input broken on pool-image-text-xs (RESOLVED, 2026-11-15)
+
+Report: only text works on either pool class; image input on
+pool-image-text-xs is broken - probably coordinator-level.
+
+**RESOLVED 2026-11-15 (repro failed - it works now; root cause = the
+2026-11-14 class-catalog fix)**:
+
+Code audit (the whole chain is byte-transparent for image parts):
+- origin router: `origin_request` PUTs the raw body verbatim
+  (pool-dispatch.cpp ~line 770: `cli.Put(..., raw_body,
+  "application/octet-stream")`); local-first (`pick_local_member`) uses
+  ONLY the local member list, no catalog.
+- coordinator: body stored raw on disk (write .part + rename), served
+  back with a bare `io.Copy` (jobs.go handleGetBody).
+- serving router: `serve_streaming` builds `server_http_req{..., body,
+  ...}` and proxies the raw body to the child's /v1/chat/completions.
+- The reformat path (the only body-rewriting code, and the only place
+  that would break image parts - `common_chat_msgs_parse_oaicompat`
+  throws on `image_url` parts, chat.cpp:373) is NOT triggered for this
+  class: origin_template_hash is empty or equal to the serving hash
+  (single member, one template).
+- The child has always carried the mmproj in the fleet preset
+  (`mmproj = /mnt/data/ai_models/mmproj-Qwen-Drive-1.0-4B-F16.gguf`);
+  router.log shows `loaded multimodal model` from fleet start.
+
+Mechanism of the earlier failure: before the 2026-11-14 fix the class
+catalog never contained pool-image-text-xs (finding #1 in the "Fleet
+launch verification false positive" section). With the 4B slot FREE,
+requests were served local-first (catalog not involved) - text AND image
+would work. With the 4B slot BUSY, the request enqueued on the
+coordinator, which could not dispatch a class it did not know - the job
+sat pending to expiry and the request failed. The owner's image test
+drove that path; text tests happened to hit the free-slot path. The
+owner's "probably coordinator-level" guess was correct.
+
+**Live proof (2026-11-15, both paths)**: 64x64 red-circle-on-white PNG
+as `data:image/png;base64` part, prompt "What shape and color do you
+see in this image?" (max_tokens 100):
+- local path (router1 :8000, 4B local): "The image shows a **red
+circle**..." - correct.
+- cross-router (router2 :8123 -> coordinator intake/relay -> router1
+  serving): "The image shows a **red circle**..." - correct.
+No further code change needed.
+
+Hypotheses (ranked):
+1. The router's pool path drops/mangles `image_url` content parts -
+   check `pool-reformat.cpp` / `pool-batches.cpp` body normalization and
+   the WS-17 reformat pass (a JSON round-trip that may not preserve
+   non-text parts).
+2. The coordinator's intake re-serializes the queued body (not
+   byte-transparent) and loses the image part.
+3. The child (Qwen-Drive-4B) receives a text-only request and silently
+   ignores the image (least likely: the local path uses the same child).
+
+Investigation plan:
+1. Baseline: image request to the 4B on a LOCAL (non-pool) route - does
+   the child handle it at all?
+2. Repro: minimal POST to pool-image-text-xs with one small image part;
+   compare the bytes the child receives in the local route vs the pool
+   route (loopback tcpdump or temporary env-gated debug logging - no
+   body logging by default, anti-memory).
+3. Code audit: pool-reformat.cpp content-part handling; coordinator
+   intake body storage (byte-transparent or JSON-parsed?).
+4. Fix + regression test: image content through pool-image-text-xs
+   (cross-router if possible) must reach the child intact.
+
 ## Fleet launch verification "false positive" - real findings (2026-11-14)
 
 `launch-fleet.sh` reported
@@ -864,3 +931,81 @@ Verify (live, after unblock): `/pool/classes` shows
 `pool-text-md member_count=2 ctx=262144` and
 `pool-image-text-xs member_count=1 ctx=32768`; a
 `pool-image-text-xs` chat request answers in ~0.6 s.
+
+## Coordinator postgres: psql-per-query -> pgx connection pool (2026-11-14)
+
+The coordinator's DB layer spawned `psql(1)` for every query. Known weakness
+before the cloud move (process spawn + network RTT per query; more fragile
+with cloud RTT). Replaced with `database/sql` + `jackc/pgx v5.7.5`
+(pgx pinned to the v5.7.x line because v5.13+ forces a go 1.25 toolchain
+download; the box has go 1.24.5 and /tmp is a 64MB tmpfs that ENOSPCs go's
+build scratch - see the go env block in run-demo.sh / test-pooldb.sh).
+
+What changed (all in pool-coordinator):
+- `internal/pooldb`: `DB` is now a real pool (max 10 open / 5 idle,
+  idle 1 min, lifetime 1 h for cloud middleboxes). `Query` keeps the exact
+  row contract of `psql -At -F,`: columns comma-joined, NULL empty,
+  booleans `t`/`f`, uuids lowercase hex. timestamptz is now RFC3339Nano
+  (dispatch's parseTS accepts it; the portal's JS `new Date` parses it
+  better than the old psql space format, which it only displayed raw).
+- `internal/schema`: applies the embedded schema through pooldb
+  (no psql exec left in the module).
+- New integration test `internal/pooldb/pooldb_test.go`: cell rendering,
+  bool/int/count, 10-goroutine concurrency, all against a scratch table
+  it creates and drops.
+
+The first DB-backed suite run found THREE real problems, all fixed and
+re-verified GREEN:
+1. **Offer race (the important one)** - reproduced 16-17/20 by a
+   sub-millisecond accept driver (`loop/go-tmp/pgx-repro/godrv`).
+   `offerNext` sent the work_offer SSE *before* the `serving_router_id`
+   UPDATE committed; an accept that outran the UPDATE read NULL and 409'd
+   ("stale event"). Latent since the psql era (both sides were 10-20 ms
+   process spawns; the UPDATE always started first). With pooled
+   connections the UPDATE is a ~1 ms commit that a LOCAL router's accept
+   (the whole point of this pool) beats. Fix: the offered row now commits
+   BEFORE `SendEvent`; a failed persist moves to the next candidate
+   (dispatch.go only). Re-verified: repro now 0/20.
+2. **Teardown leak** - `Server.Shutdown` never closed the pool; idle
+   backends blocked `DROP DATABASE` in all 80 e2e teardowns. Fix: Shutdown
+   closes the pool after `disp.Stop` (the dispatcher is one synchronous
+   goroutine, so no DB work is in flight when the pool closes).
+3. **Stale test expectation (latent since b466ec9)** - the schema test
+   asserted 6 classes; the committed schema seeds 7 (the pool-image-text-xs
+   capability class was added without updating the test; every "green" run
+   since was in a DB-unreachable context where the test skips). Fix:
+   expectation -> 7 with a comment.
+
+Fidelity checks done statically: the only timestamp-string consumer is
+`parseTS` (accepts RFC3339Nano); `jobRow.AcceptedAt` is an existence
+check only; the portal falls back to raw-string display when JS cannot
+parse, so the format change is neutral-to-better; pgx's default
+`sslmode=prefer` matches libpq (no DSN change needed).
+
+Owner procedure (host terminal; the socket /var/run/postgresql is invisible
+from the sandbox and lanes, so the DB tests skip there):
+```
+bash /home/sid/projects/llama-pool/ops/test-pooldb.sh   # build + vet + integration + full suite
+bash /home/sid/projects/llama-pool/ops/launch-fleet.sh  # rebuilds+redeploys the coordinator (run-demo.sh builds it)
+```
+Status: VERIFIED GREEN (2026-11-14/15): repro 0/20 (was 16-17/20), full
+DB-backed suite all packages ok, 163 leftover scratch DBs cleaned, the
+protected DBs (pool_demo/pool_fleet/pool_dev_scratch/postgres) intact.
+Live redeploy of the new coordinator binary pending the owner's run.
+
+## Router log: 503 "no slot available" is the dashboard probe, not a failure (2026-11-14)
+
+`router.log` accumulates ~1000 `W srv error: ... status=503
+type=unavailable_error message="no slot available"` lines over a few hours
+while the 27B is busy. Decoded: it is the owner's monitor dashboard
+(monitor-llama.py, `REFRESH_RATE = 2`) polling
+`GET /slots?model=<m>&fail_on_no_slot=...` for each loaded model every 2 s.
+The server treats the parameter's PRESENCE as the enable flag
+(`if (!req.get_param("fail_on_no_slot").empty())`), and the dashboard's
+docstring says "503 means all slots are busy" - so the 503 is the intended
+busy signal, and the `W` line is the child merely logging that it returned
+an error response. Harmless; a cosmetic log-noise candidate if it ever
+annoys. Verified 2026-11-14: the only real error events in the owner's
+session since the fleet restart were zero; coordinator log clean, including
+a 179k-prompt / 591.7 s job completing without cap or timeout (KI-1/KI-4
+live proof).
