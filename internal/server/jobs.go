@@ -60,6 +60,18 @@ func (s *Server) handleIntake(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Fast-fail a memberless class (owner decision): a job that no loaded
+	// member can serve is refused before it is staged, not queued to fail.
+	// A model mid-load is not a member yet, so the refusal says "may be
+	// loading"; a router that is merely disconnected keeps its loaded rows
+	// and is not refused (a reconnect is normal).
+	if n := s.classLiveMembers(r.Context(), ji.Tag); n == 0 {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		fmt.Fprintf(w, `{"error":"class_empty","message":"no loaded member for class %s (a model may be loading; retry shortly)"}`, ji.Tag)
+		return
+	}
+
 	// Insert the job; a same-(user_id, request_id) conflict resolves below.
 	jobID := pooldb.NewUUID()
 	if err := s.insertJob(r.Context(), userID, routerID, ji, jobID); err != nil {
@@ -162,6 +174,21 @@ func (s *Server) dedupeExisting(ctx context.Context, userID, requestID string) (
 		return "", 0, false
 	}
 	return f[0], int64(age), true
+}
+
+// classLiveMembers counts the class's loaded members on live routers.
+// It fails open (-1) on DB trouble: the fast-fail is an optimization, and
+// the dispatch loop's own member check stays the source of truth.
+func (s *Server) classLiveMembers(ctx context.Context, classID string) int {
+	n, err := s.db.Count(ctx, fmt.Sprintf(`
+select count(*) from class_members cm
+join routers r on r.id = cm.router_id and r.deleted_at is null
+where cm.class_id = %s`, pooldb.S(classID)))
+	if err != nil {
+		s.logf("intake: class member count for %s: %v", classID, err)
+		return -1
+	}
+	return n
 }
 
 // validateJobIntake enforces the catalog §4 constraints (metadata only; D-G5 id

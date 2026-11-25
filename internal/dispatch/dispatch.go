@@ -773,16 +773,19 @@ func beforeInLine(a, b *jobState) bool {
 type candidate struct {
 	routerID, routerName, modelID string
 	nCtx, nSlots, busySlots       int
+	vramMB                         int // model file size in MB (0 = unknown)
 }
 
 // selectCandidates returns the ordered, connected, de-duplicated candidates for j:
 // loaded models on connected routers of the class with a free slot and enough
-// context (D-D1/D-D3/D-D4). Ordered by context headroom (n_ctx desc, then
-// router name for determinism). Excluded models (for this user, D-F1) are
-// skipped.
+// context (D-D1/D-D3/D-D4). Ordered fastest-first (owner default): the
+// smallest footprint (vram_mb, the model file size ~ params x quant; unknown
+// ranks last), then context headroom, then router name for determinism.
+// Measured speed re-ranks the list once more (rankBySpeed). Excluded models
+// (for this user, D-F1) are skipped.
 func (d *Dispatcher) selectCandidates(j *jobState) []candidate {
 	rows, err := d.db.Query(context.Background(), fmt.Sprintf(`
-select rm.router_id, r.router_name, rm.model_id, rm.n_ctx, rm.n_slots, rm.busy_slots
+select rm.router_id, r.router_name, rm.model_id, rm.n_ctx, rm.n_slots, rm.busy_slots, rm.vram_mb
 from class_members cm
 join router_models rm on rm.router_id = cm.router_id and rm.model_id = cm.model_id
 join routers r on r.id = cm.router_id and r.deleted_at is null
@@ -794,7 +797,8 @@ where cm.class_id = %s
     select 1 from exclusions e
     where e.owner_id = %s and e.router_id = rm.router_id and e.model_id = rm.model_id and e.excluded
   )
-order by rm.n_ctx desc, r.router_name asc`, pooldb.S(j.Tag), pooldb.I64(int64(j.EstCtxNeeded)), pooldb.UUID(j.UserID)))
+order by (rm.vram_mb is null) asc, rm.vram_mb asc, rm.n_ctx desc, r.router_name asc`,
+		pooldb.S(j.Tag), pooldb.I64(int64(j.EstCtxNeeded)), pooldb.UUID(j.UserID)))
 	if err != nil {
 		d.logf("dispatch: candidate query for job %s: %v", j.JobID, err)
 		return nil
@@ -803,12 +807,13 @@ order by rm.n_ctx desc, r.router_name asc`, pooldb.S(j.Tag), pooldb.I64(int64(j.
 	seen := map[string]bool{}
 	for _, row := range rows {
 		f := strings.Split(row, ",")
-		if len(f) < 6 {
+		if len(f) < 7 {
 			continue
 		}
 		c := candidate{
 			routerID: f[0], routerName: f[1], modelID: f[2],
 			nCtx: atoiCell(f[3]), nSlots: atoiCell(f[4]), busySlots: atoiCell(f[5]),
+			vramMB: atoiCell(f[6]),
 		}
 		if !d.hub.Connected(c.routerID) {
 			continue
@@ -820,6 +825,76 @@ order by rm.n_ctx desc, r.router_name asc`, pooldb.S(j.Tag), pooldb.I64(int64(j.
 		out = append(out, c)
 	}
 	return out
+}
+
+// measuredSpeeds returns the median tokens/s per model from recent clean
+// records (the pool's own token timings). A model without usable history
+// (no completed job, or nothing with a real response) is absent from the map.
+func (d *Dispatcher) measuredSpeeds(modelIDs []string) map[string]float64 {
+	if len(modelIDs) == 0 {
+		return nil
+	}
+	in := make([]string, 0, len(modelIDs))
+	for _, id := range modelIDs {
+		in = append(in, pooldb.S(id))
+	}
+	rows, err := d.db.Query(context.Background(), fmt.Sprintf(`
+select model_id, response_tokens, t_service_ms from (
+  select model_id, response_tokens, t_service_ms,
+         row_number() over (partition by model_id order by created_at desc) as rn
+  from records
+  where model_id in (%s) and ok and response_tokens >= 16 and t_service_ms > 0
+) t where rn <= 16`, strings.Join(in, ", ")))
+	if err != nil {
+		d.logf("dispatch: measured speeds query: %v", err)
+		return nil
+	}
+	vals := map[string][]float64{}
+	for _, row := range rows {
+		f := strings.Split(row, ",")
+		if len(f) < 3 {
+			continue
+		}
+		tok, err1 := strconv.ParseInt(f[1], 10, 64)
+		ms, err2 := strconv.ParseInt(f[2], 10, 64)
+		if err1 != nil || err2 != nil || ms <= 0 {
+			continue
+		}
+		vals[f[0]] = append(vals[f[0]], float64(tok)/float64(ms)*1000.0)
+	}
+	out := map[string]float64{}
+	for model, vs := range vals {
+		sort.Float64s(vs)
+		out[model] = vs[len(vs)/2] // median: robust to one hot or cold run
+	}
+	return out
+}
+
+// rankBySpeed reorders passCands fastest-first (owner default): candidates
+// with a measured tokens/s history come first, ordered by speed; the rest
+// keep the SQL footprint order (smallest file ~ params x quant first). A
+// measurement is a fact, the footprint a guess, so measured members lead.
+func (d *Dispatcher) rankBySpeed(j *jobState) {
+	ids := make([]string, 0, len(j.passCands))
+	for _, c := range j.passCands {
+		ids = append(ids, c.modelID)
+	}
+	speeds := d.measuredSpeeds(ids)
+	if len(speeds) == 0 {
+		return
+	}
+	var with, without []candidate
+	for _, c := range j.passCands {
+		if _, ok := speeds[c.modelID]; ok {
+			with = append(with, c)
+		} else {
+			without = append(without, c)
+		}
+	}
+	sort.SliceStable(with, func(i, k int) bool {
+		return speeds[with[i].modelID] > speeds[with[k].modelID]
+	})
+	j.passCands = append(with, without...)
 }
 
 // hasMembers reports whether the class has any loaded member on a connected
@@ -958,14 +1033,15 @@ func (d *Dispatcher) offerNext(j *jobState) {
 		return
 	}
 	// e2e fix: cache the candidate list for the pass instead of re-selecting on
-	// every rejection. The list is ordered by context headroom then router name;
-	// re-selecting per rejection changes its size/order as routers' live
-	// connectivity fluctuates (a long-poll router disconnects each time it
+	// every rejection. The list is ordered fastest-first (footprint then
+	// headroom); re-selecting per rejection changes its size/order as routers'
+	// live connectivity fluctuates (a long-poll router disconnects each time it
 	// receives an offer), which left the index pointing past the end of a
 	// shorter list so the next member was silently skipped (cross-member
 	// never dispatched). Capturing once keeps the index stable for the pass.
 	if j.passCands == nil {
 		j.passCands = d.selectCandidates(j)
+		d.rankBySpeed(j) // fastest-first: measured tokens/s where history exists
 		d.frontContHint(j) // D-E2/D-E3: hinted router to the front of the list
 	}
 	// Catalog 3.3: the offer that fronts the hinted router is marked "skip"

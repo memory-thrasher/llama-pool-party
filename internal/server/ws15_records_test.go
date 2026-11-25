@@ -208,16 +208,21 @@ func TestWS15_Records_ClientDisconnected(t *testing.T) {
 	assertOneRecord(t, env, ctx, jobID, "f", poolproto.ErrorClientDisconnected, "live", "", "")
 }
 
-// TestWS15_Records_ModelGone: a class nobody loaded fails with model_gone
+// TestWS15_Records_MemberGoneQueued: the only member unloads while the job
+// sits queued; the dispatch sweep re-validates and fails it with model_gone
 // (D-C7); one row.
-func TestWS15_Records_ModelGone(t *testing.T) {
+func TestWS15_Records_MemberGoneQueued(t *testing.T) {
 	env := newE2E(t)
 	ctx := context.Background()
 	fr := ws15Router(t, env, "ws15-mg")
 
 	body := []byte(`WS15-MG-BODY-` + strings.Repeat("m", 512))
-	jobID, err := fr.Intake(ctx, pooldb.NewUUID(), "pool-text-xl", 128, 4096, nil, body)
+	// The class has a member at intake, so the fast-fail does not trip.
+	jobID, err := fr.Intake(ctx, pooldb.NewUUID(), "pool-text-md", 128, 4096, nil, body)
 	must(t, err)
+
+	// The only member unloads while the job sits queued.
+	must(t, fr.PostCapacity(ctx, []poolproto.ModelEntry{}))
 
 	waitFailed(t, env, ctx, jobID, 20*time.Second)
 	assertOneRecord(t, env, ctx, jobID, "f", poolproto.ErrorModelGone, "live", "", "")
@@ -458,15 +463,19 @@ func TestWS15_AntiMemory_Canary(t *testing.T) {
 	// D-I2: the ok terminal purged the staged body.
 	assertBodyPurged(t, env.dataDir, jobID)
 
-	// fail terminal (model_gone): a fresh canary; the staged body is purged
-	// and the canary stays out of the logs.
+	// fail path: a fresh canary in a memberless class is refused at intake
+	// (409 class_empty) - the body never reaches the coordinator, so the
+	// canary must stay out of the logs and off disk.
 	canary2 := makeCanary40(t)
-	body2 := []byte(`{"canary":"` + canary2 + `"}`)
-	job2, err := fr.Intake(ctx, pooldb.NewUUID(), "pool-text-xl", 128, 4096, nil, body2)
-	must(t, err)
-	waitFailed(t, env, ctx, job2, 20*time.Second)
-	assertBodyPurged(t, env.dataDir, job2)
-	if strings.Contains(env.logs.String(), canary2) {
-		t.Fatalf("canary found in coordinator logs after the fail terminal (D-I1)")
+	_, status, err := fr.IntakeMeta(ctx, pooldb.NewUUID(), "pool-text-xl", 128, 4096, nil)
+	if err == nil {
+		t.Fatalf("intake for a memberless class succeeded, want refusal")
 	}
+	if status != http.StatusConflict {
+		t.Fatalf("refusal status = %d, want 409", status)
+	}
+	if strings.Contains(env.logs.String(), canary2) {
+		t.Fatalf("canary found in coordinator logs after the refused intake (D-I1)")
+	}
+	assertCanaryAbsentInDir(t, env.dataDir, canary2)
 }

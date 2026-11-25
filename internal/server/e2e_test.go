@@ -438,9 +438,11 @@ func TestE2E_IntakeIdempotency_RequestID(t *testing.T) {
 	}
 }
 
-// TestE2E_NoMembers_ModelGone: intake for a class nobody has loaded must
-// fail with model_gone (D-C7), mirrored to the originator with a records row.
-func TestE2E_NoMembers_ModelGone(t *testing.T) {
+// TestE2E_NoMembers_IntakeFastFail: intake for a class nobody has loaded is
+// refused at intake with 409 class_empty (owner decision: a job no loaded
+// member can serve is refused before it is staged, not queued to fail). Once
+// a member loads, the same tag is accepted.
+func TestE2E_NoMembers_IntakeFastFail(t *testing.T) {
 	env := newE2E(t)
 	frA := NewFakeRouter(env.baseURL, env.token, "fr-a", "fake-a")
 	frA.LoadModel("md-a", []string{"pool-text-md"}, 32768, 1, 0, poolproto.ModelLoaded)
@@ -448,40 +450,144 @@ func TestE2E_NoMembers_ModelGone(t *testing.T) {
 	must(t, frA.Connect(context.Background()))
 
 	ctx := context.Background()
-	body := []byte(`WS06-MG-BODY-` + strings.Repeat("m", 512))
 	// pool-text-xl: nobody has a model with this tag.
-	jobID, err := frA.Intake(ctx, pooldb.NewUUID(), "pool-text-xl", 128, 4096, nil, body)
-	must(t, err)
-
-	// The originator's subscribe sees the error envelope (no relay for a
-	// failed job).
-	ev, err := frA.NextEvent(ctx, 15*time.Second)
-	must(t, err)
-	if ev.Type != poolproto.TypeError {
-		t.Fatalf("envelope type = %s, want error", ev.Type)
+	jobID, status, err := frA.IntakeMeta(ctx, pooldb.NewUUID(), "pool-text-xl", 128, 4096, nil)
+	if err == nil {
+		t.Fatalf("intake for a memberless class succeeded (job %s, status %d), want refusal", jobID, status)
 	}
-	var rep poolproto.ErrorReport
-	if err := json.Unmarshal(ev.Payload, &rep); err != nil || rep.Code != "model_gone" || rep.JobID != jobID {
-		t.Fatalf("bad error report: %v (%v)", rep, err)
+	if status != http.StatusConflict {
+		t.Fatalf("refusal status = %d, want 409", status)
 	}
 
-	// Records row: not ok, error_code = model_gone, router is null.
-	rows, err := env.db.Query(ctx, fmt.Sprintf(
-		"select ok, error_code, router_id from records where job_id = %s", pooldb.UUID(jobID)))
+	// Nothing was staged: no queue row, no records row, no body file.
+	n, err := env.db.Count(ctx, "select count(*) from queue_jobs")
 	must(t, err)
-	if len(rows) != 1 {
-		t.Fatalf("records rows = %d, want 1", len(rows))
+	if n != 0 {
+		t.Fatalf("queue_jobs rows = %d, want 0", n)
 	}
-	r := strings.Split(rows[0], ",")
-	if r[0] != "f" || r[1] != "model_gone" || r[2] != "" {
-		t.Fatalf("bad records row: %s", rows[0])
-	}
-
-	// Body staged on intake, purged on terminal.
+	// the jobs dir is created lazily on the first staged body; absent dir =
+	// nothing staged
 	entries, err := os.ReadDir(env.dataDir + "/jobs")
+	if err == nil && len(entries) != 0 {
+		t.Fatalf("body files staged for a refused intake: %v", entries)
+	}
+
+	// Once a member loads, the same tag is accepted.
+	frB := NewFakeRouter(env.baseURL, env.token, "fr-b", "fake-b")
+	frB.LoadModel("xl-b", []string{"pool-text-xl"}, 32768, 1, 0, poolproto.ModelLoaded)
+	frB.SetPolicy(AcceptPolicy{})
+	must(t, frB.Connect(context.Background()))
+	jobID, status, err = frA.IntakeMeta(ctx, pooldb.NewUUID(), "pool-text-xl", 128, 4096, nil)
 	must(t, err)
-	if len(entries) != 0 {
-		t.Fatalf("body file not purged: %v", entries)
+	if status != http.StatusCreated {
+		t.Fatalf("intake after a member loaded: status = %d, want 201", status)
+	}
+	_ = jobID
+}
+
+// servedByRouterID returns the records row router_id for jobID ("" = none).
+func servedByRouterID(t *testing.T, env *e2eEnv, ctx context.Context, jobID string) string {
+	t.Helper()
+	rows, err := env.db.Query(ctx, fmt.Sprintf(
+		"select coalesce(router_id::text, '') from records where job_id = %s", pooldb.UUID(jobID)))
+	must(t, err)
+	if len(rows) == 0 {
+		return ""
+	}
+	return strings.Split(rows[0], ",")[0]
+}
+
+// TestE2E_FastestFirst_Footprint: two free members of one class, no measured
+// history; the smaller footprint (model file ~ params x quant) is offered
+// first (owner default: the fastest matching model).
+func TestE2E_FastestFirst_Footprint(t *testing.T) {
+	env := newE2E(t)
+	ctx := context.Background()
+	frA := NewFakeRouter(env.baseURL, env.token, "fr-a", "fake-a") // the big model
+	frA.LoadModel("big-a", []string{"pool-text-md"}, 32768, 1, 0, poolproto.ModelLoaded)
+	must(t, frA.Connect(ctx))
+	must(t, frA.PostCapacity(ctx, []poolproto.ModelEntry{{
+		ModelID: "big-a", Tags: []string{"pool-text-md"},
+		NCtx: 32768, NSlots: 1, BusySlots: 0, Status: poolproto.ModelLoaded, VramMB: intPtr(16000),
+	}}))
+	frB := NewFakeRouter(env.baseURL, env.token, "fr-b", "fake-b") // the small model
+	frB.LoadModel("small-b", []string{"pool-text-md"}, 32768, 1, 0, poolproto.ModelLoaded)
+	must(t, frB.Connect(ctx))
+	must(t, frB.PostCapacity(ctx, []poolproto.ModelEntry{{
+		ModelID: "small-b", Tags: []string{"pool-text-md"},
+		NCtx: 32768, NSlots: 1, BusySlots: 0, Status: poolproto.ModelLoaded, VramMB: intPtr(3000),
+	}}))
+
+	body := []byte(`WS06-FF-FOOTPRINT-` + strings.Repeat("f", 512))
+	jobID, err := frA.Intake(ctx, pooldb.NewUUID(), "pool-text-md", 128, 4096, nil, body)
+	must(t, err)
+
+	// The offer must reach the smaller-footprint member first (the fake
+	// router is manual: the test drives the accept, like a real router's
+	// local dispatch would).
+	of := nextOffer(t, frB, ctx, 15*time.Second)
+	if of.JobID != jobID {
+		t.Fatalf("offer job = %s, want %s", of.JobID, jobID)
+	}
+	ndjson := []string{`{"choices":[{"delta":{"content":"ff"}}]}`, "data: [DONE]"}
+	must(t, frB.AcceptAndServe(ctx, of.JobID, len(body), "", ndjson))
+	waitRecord(t, env, ctx, jobID, 15*time.Second)
+
+	got := servedByRouterID(t, env, ctx, jobID)
+	if got != frB.ID() {
+		t.Fatalf("served by router %s, want the small-footprint member %s", got, frB.ID())
+	}
+}
+
+// TestE2E_FastestFirst_Measured: the same two members, but the big model has
+// a measured history that is faster than the small model's; the measurement
+// is a fact, the footprint a guess, so the measured-fast big member is
+// offered first.
+func TestE2E_FastestFirst_Measured(t *testing.T) {
+	env := newE2E(t)
+	ctx := context.Background()
+	frA := NewFakeRouter(env.baseURL, env.token, "fr-a", "fake-a") // big, measured fast
+	frA.LoadModel("big-a", []string{"pool-text-md"}, 32768, 1, 0, poolproto.ModelLoaded)
+	must(t, frA.Connect(ctx))
+	must(t, frA.PostCapacity(ctx, []poolproto.ModelEntry{{
+		ModelID: "big-a", Tags: []string{"pool-text-md"},
+		NCtx: 32768, NSlots: 1, BusySlots: 0, Status: poolproto.ModelLoaded, VramMB: intPtr(16000),
+	}}))
+	frB := NewFakeRouter(env.baseURL, env.token, "fr-b", "fake-b") // small, measured slow
+	frB.LoadModel("small-b", []string{"pool-text-md"}, 32768, 1, 0, poolproto.ModelLoaded)
+	must(t, frB.Connect(ctx))
+	must(t, frB.PostCapacity(ctx, []poolproto.ModelEntry{{
+		ModelID: "small-b", Tags: []string{"pool-text-md"},
+		NCtx: 32768, NSlots: 1, BusySlots: 0, Status: poolproto.ModelLoaded, VramMB: intPtr(3000),
+	}}))
+
+	// Measured history: big-a ~100 tokens/s, small-b ~10 tokens/s.
+	must(t, env.db.Exec(ctx, fmt.Sprintf(`
+insert into records (job_id, model_id, response_tokens, t_service_ms, ok)
+values (%s, 'big-a', 200, 2000, true),
+       (%s, 'big-a', 190, 1900, true),
+       (%s, 'small-b', 100, 10000, true),
+       (%s, 'small-b', 95, 9500, true)`,
+		pooldb.UUID(pooldb.NewUUID()), pooldb.UUID(pooldb.NewUUID()),
+		pooldb.UUID(pooldb.NewUUID()), pooldb.UUID(pooldb.NewUUID()))))
+
+	body := []byte(`WS06-FF-MEASURED-` + strings.Repeat("g", 512))
+	jobID, err := frA.Intake(ctx, pooldb.NewUUID(), "pool-text-md", 128, 4096, nil, body)
+	must(t, err)
+
+	// The offer must reach the measured-fast member first - even though its
+	// footprint is the larger of the two.
+	of := nextOffer(t, frA, ctx, 15*time.Second)
+	if of.JobID != jobID {
+		t.Fatalf("offer job = %s, want %s", of.JobID, jobID)
+	}
+	ndjson := []string{`{"choices":[{"delta":{"content":"ff"}}]}`, "data: [DONE]"}
+	must(t, frA.AcceptAndServe(ctx, of.JobID, len(body), "", ndjson))
+	waitRecord(t, env, ctx, jobID, 15*time.Second)
+
+	got := servedByRouterID(t, env, ctx, jobID)
+	if got != frA.ID() {
+		t.Fatalf("served by router %s, want the measured-fast member %s", got, frA.ID())
 	}
 }
 

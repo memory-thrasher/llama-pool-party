@@ -14,6 +14,12 @@ func TestClassParamsFromTag(t *testing.T) {
 		{"pool-image-text-xs", "xs", "image-text", 0, 10_000_000_000},
 		{"pool-audio-lg", "lg", "audio", 60_000_000_000, 250_000_000_000},
 		{"pool-weird", "", "weird", 0, 0},
+		// identity rungs (code-generated classes): family / generation / band
+		// combinations derive the bucket from the band token when present
+		{"pool-text-qwen", "", "text-qwen", 0, 0},
+		{"pool-text-qwen-md", "md", "text-qwen", 25_000_000_000, 60_000_000_000},
+		{"pool-text-qwen3.8", "", "text-qwen3.8", 0, 0},
+		{"pool-image-text-qwen-md", "md", "image-text-qwen", 25_000_000_000, 60_000_000_000},
 	}
 	for _, c := range cases {
 		bucket, cap, minP, maxP := classParamsFromTag(c.tag)
