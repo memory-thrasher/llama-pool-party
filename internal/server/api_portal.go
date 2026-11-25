@@ -159,6 +159,7 @@ type portalModel struct {
 }
 
 type portalToken struct {
+	ID        string `json:"id"` // needed by the revoke endpoints
 	Name      string `json:"name"`
 	CreatedAt string `json:"created_at"`
 	Revoked   bool   `json:"revoked"`
@@ -241,17 +242,17 @@ order by rm.model_id, rt.id`, pooldb.UUID(userID), pooldb.UUID(userID)))
 	}
 
 	trows, err := s.db.Query(ctx, fmt.Sprintf(
-		"select name, created_at, revoked_at is null from user_tokens where user_id = %s order by created_at desc",
+		"select id::text, name, created_at, revoked_at is null from user_tokens where user_id = %s order by created_at desc",
 		pooldb.UUID(userID)))
 	if err == nil {
 		for _, row := range trows {
 			tf := strings.Split(row, ",")
-			if len(tf) < 2 {
+			if len(tf) < 3 {
 				continue
 			}
-			tk := portalToken{Name: tf[0], CreatedAt: tf[1]}
-			if len(tf) > 2 {
-				tk.Revoked = tf[2] != "t"
+			tk := portalToken{ID: tf[0], Name: tf[1], CreatedAt: tf[2]}
+			if len(tf) > 3 {
+				tk.Revoked = tf[3] != "t"
 			}
 			me.Tokens = append(me.Tokens, tk)
 		}

@@ -124,19 +124,20 @@ func (s *Server) adminListUsers(w http.ResponseWriter, r *http.Request, userID s
 			u.ActivatedAt = f[6]
 		}
 
-		trows, err := s.db.Query(ctx, fmt.Sprintf("select name, created_at, revoked_at from user_tokens where user_id = %s order by created_at desc", pooldb.UUID(f[0])))
+		trows, err := s.db.Query(ctx, fmt.Sprintf("select id::text, name, created_at, revoked_at from user_tokens where user_id = %s order by created_at desc", pooldb.UUID(f[0])))
 		if err == nil {
 			for _, trow := range trows {
 				tf := strings.Split(trow, ",")
-				if len(tf) < 2 {
+				if len(tf) < 3 {
 					continue
 				}
 				ut := tokenResponse{
-					Name:       tf[0],
-					CreatedAt:  tf[1],
+					ID:         tf[0],
+					Name:       tf[1],
+					CreatedAt:  tf[2],
 				}
-				if len(tf) > 2 && tf[2] != "" && tf[2] != "NULL" {
-					ut.RevokedAt = tf[2]
+				if len(tf) > 3 && tf[3] != "" && tf[3] != "NULL" {
+					ut.RevokedAt = tf[3]
 				}
 				u.Tokens = append(u.Tokens, ut)
 			}
@@ -342,19 +343,20 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var tokens []tokenResponse
-	trows, err := s.db.Query(ctx, fmt.Sprintf("select name, created_at, revoked_at from user_tokens where user_id = %s order by created_at desc", pooldb.UUID(userID)))
+	trows, err := s.db.Query(ctx, fmt.Sprintf("select id::text, name, created_at, revoked_at from user_tokens where user_id = %s order by created_at desc", pooldb.UUID(userID)))
 	if err == nil {
 		for _, trow := range trows {
 			tf := strings.Split(trow, ",")
-			if len(tf) < 2 {
+			if len(tf) < 3 {
 				continue
 			}
 			ut := tokenResponse{
-				Name:       tf[0],
-				CreatedAt:  tf[1],
+				ID:         tf[0],
+				Name:       tf[1],
+				CreatedAt:  tf[2],
 			}
-			if len(tf) > 2 && tf[2] != "" && tf[2] != "NULL" {
-				ut.RevokedAt = tf[2]
+			if len(tf) > 3 && tf[3] != "" && tf[3] != "NULL" {
+				ut.RevokedAt = tf[3]
 			}
 			tokens = append(tokens, ut)
 		}

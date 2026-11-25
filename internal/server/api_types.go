@@ -19,6 +19,7 @@ type userResponse struct {
 }
 
 type tokenResponse struct {
+	ID         string `json:"id"` // needed by the revoke endpoints
 	Name       string `json:"name"`
 	CreatedAt  string `json:"created_at"`
 	RevokedAt  string `json:"revoked_at,omitempty"`
