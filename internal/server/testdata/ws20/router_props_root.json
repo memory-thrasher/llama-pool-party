@@ -1,0 +1,13 @@
+{
+  "role": "router",
+  "max_instances": 4,
+  "models_autoload": true,
+  "model_alias": "llama-server",
+  "model_path": "none",
+  "default_generation_settings": {"params": {}, "n_ctx": 0},
+  "ui_settings": {},
+  "build_info": "b0000-router",
+  "cors_proxy_enabled": false,
+  "ui_agent": false,
+  "connect_code": "ROUTER-CONNECT-CODE"
+}

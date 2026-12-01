@@ -535,7 +535,38 @@ func (s *Server) handleClasses(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
-	rows, err := s.db.Query(r.Context(), `
+	ads, err := s.classAds(r.Context())
+	if err != nil {
+		http.Error(w, "classes query: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	out := []map[string]any{}
+	for _, a := range ads {
+		out = append(out, map[string]any{
+			"tag": a.Tag, "member_count": a.MemberCount,
+			"min_ctx": a.MinCtx, "max_ctx": a.MaxCtx, "advertised_ctx": a.AdvertisedCtx,
+			"available": a.Available,
+			"idle": a.Idle,
+			"serving": a.MemberCount - a.Idle,
+			"queued": a.Queued,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"protocol": 1, "classes": out})
+}
+
+// classAd is one advertised class: >= 1 loaded member on a live router.
+type classAd struct {
+	Tag                         string
+	MemberCount, MinCtx, MaxCtx int
+	AdvertisedCtx               int // min(round(avg + pop_std), max)
+	Available, Idle, Queued     int
+}
+
+// classAds computes the class advertisement state, sorted by tag. It is the
+// single source for GET /pool/classes and the direct-intake read surface
+// (GET /models, GET /props), so the harness and the routers never diverge.
+func (s *Server) classAds(ctx context.Context) ([]classAd, error) {
+	rows, err := s.db.Query(ctx, `
 select cm.class_id, rm.n_ctx, rm.busy_slots, rm.n_slots
 from class_members cm
 join router_models rm on rm.router_id = cm.router_id and rm.model_id = cm.model_id
@@ -543,17 +574,15 @@ join routers r on r.id = cm.router_id and r.deleted_at is null
 where rm.status = 'loaded'
 order by cm.class_id, rm.n_ctx`)
 	if err != nil {
-		http.Error(w, "classes query: "+err.Error(), http.StatusInternalServerError)
-		return
+		return nil, err
 	}
 	// queued jobs per class (pending + offered), for the capacity report
 	queued := map[string]int{}
-	qrows, err := s.db.Query(r.Context(), `
+	qrows, err := s.db.Query(ctx, `
 select class_id, count(*) from queue_jobs
 where status in ('pending','offered') group by class_id`)
 	if err != nil {
-		http.Error(w, "classes query: "+err.Error(), http.StatusInternalServerError)
-		return
+		return nil, err
 	}
 	for _, row := range qrows {
 		f := strings.Split(row, ",")
@@ -614,7 +643,7 @@ where status in ('pending','offered') group by class_id`)
 		}
 	}
 	sort.Slice(order, func(i, j int) bool { return order[i] < order[j] })
-	out := []map[string]any{}
+	out := []classAd{}
 	for _, tag := range order {
 		a := classes[tag]
 		avg := float64(a.sum) / float64(a.count)
@@ -627,17 +656,11 @@ where status in ('pending','offered') group by class_id`)
 		if advertised > a.max {
 			advertised = a.max
 		}
-		q := queued[tag]
-		out = append(out, map[string]any{
-			"tag": tag, "member_count": a.count,
-			"min_ctx": a.min, "max_ctx": a.max, "advertised_ctx": advertised,
-			"available": a.available,
-			"idle": a.idle,
-			"serving": a.count - a.idle,
-			"queued": q,
-		})
+		out = append(out, classAd{Tag: tag, MemberCount: a.count,
+			MinCtx: a.min, MaxCtx: a.max, AdvertisedCtx: advertised,
+			Available: a.available, Idle: a.idle, Queued: queued[tag]})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"protocol": 1, "classes": out})
+	return out, nil
 }
 
 // handleHealthz implements GET /healthz (no auth).

@@ -96,6 +96,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /pool/classes", s.handleClasses)
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
 
+	// Direct intake (WS-20): the OpenAI-compatible read surface at the root,
+	// for a GPU-less harness (Bearer B) and the browser (Basic B). The router
+	// serves the listing on both paths (server.cpp:182-183).
+	mux.HandleFunc("GET /models", s.handleModels)
+	mux.HandleFunc("GET /v1/models", s.handleModels)
+	mux.HandleFunc("GET /props", s.handleProps)
+
 	// Admin endpoints
 	mux.HandleFunc("POST /api/admin/users/invite", s.handleAdminInviteUser)
 	mux.HandleFunc("GET /api/admin/users", s.handleAdminListUsers)
@@ -276,6 +283,28 @@ func short(s string) string {
 func (s *Server) authUser(r *http.Request) (string, error) {
 	token := r.Header.Get("Authorization")
 	token = strings.TrimPrefix(token, "Bearer ")
+	return s.authToken(r.Context(), token)
+}
+
+// authBearerOrBasic authenticates the direct-intake surface with the one user
+// token B (D-DI-5): the harness sends it as a Bearer token (authUser, the pool
+// link's verifier, so invited users pass too); the browser sends it over HTTP
+// Basic as base64(":" + B) or base64(B + ":" + anything). Both paths verify B
+// the same way and fail with the same error (no enumeration).
+func (s *Server) authBearerOrBasic(r *http.Request) (string, error) {
+	user, pass, ok := r.BasicAuth()
+	if !ok {
+		return s.authUser(r)
+	}
+	if user == "" {
+		return s.authToken(r.Context(), pass)
+	}
+	return s.authToken(r.Context(), user)
+}
+
+// authToken verifies a plaintext user token against user_tokens (shared by
+// the Bearer and Basic paths).
+func (s *Server) authToken(ctx context.Context, token string) (string, error) {
 	tokenHash := sha256hex(token)
 	q := fmt.Sprintf(`
 select u.id
@@ -285,7 +314,7 @@ where t.token_hash = %s
   and t.revoked_at is null
   and u.status in ('invited', 'active')`,
 		pooldb.S(tokenHash))
-	userID, err := s.db.FirstString(r.Context(), q)
+	userID, err := s.db.FirstString(ctx, q)
 	if err != nil || userID == "" {
 		return "", fmt.Errorf("auth: bad, revoked, or suspended token")
 	}

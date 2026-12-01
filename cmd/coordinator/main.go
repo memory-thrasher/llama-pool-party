@@ -20,7 +20,7 @@ import (
 	"pool-coordinator/internal/server"
 )
 
-const Version = "0.1.0-dev"
+const Version = server.Version
 
 // conninfoSecretKeys are libpq conninfo keys whose values must never reach logs:
 // a conninfo can carry a password (COORD_DSN may include one as of WS-06).
