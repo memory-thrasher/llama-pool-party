@@ -33,11 +33,13 @@ type RouterHub interface {
 	// router's subscribe stream; false when the router has no open connection
 	// (the candidate is skipped) or its buffer is full.
 	SendEvent(routerID string, data []byte) bool
-	// MirrorTerminal mirrors a terminal envelope (completion/error) onto the
-	// originating router's subscribe stream AND closes its held-open
-	// GET /pool/jobs/{id}/response pipe, so the client's stream closes on
-	// failure (D-D6 catalog §6b.4).
-	MirrorTerminal(routerID, jobID string, data []byte)
+	// JobTerminal delivers a job's terminal envelope (completion/error) and
+	// closes its relay pipe, whatever the origin: a router-origin job gets the
+	// envelope on its originating router's subscribe stream (D-D6 catalog
+	// §6b.4); a coordinator-origin job (originRouter "", direct intake) hands
+	// it to the in-process waiter of the held harness socket. The envelope is
+	// always delivered before the pipe closes.
+	JobTerminal(originRouter, jobID string, data []byte)
 }
 
 // Purger deletes the staged body file for a job (D-I2: purge on
@@ -163,6 +165,7 @@ const (
 	opInternalReject
 	opContEvicted
 	opRestartFail
+	opFail
 	opDropMemory
 )
 
@@ -384,14 +387,20 @@ func (d *Dispatcher) Register(jobID string) error {
 // the offer loop (their bodies are on disk; the BodyReady gate already handles
 // a body not staged yet), and jobs that were offered or running when the
 // process died terminal-fail with coordinator_restart (their lease and relay
-// are dead). Returns (resumed, failed, error).
+// are dead), as do pending direct-intake jobs (their harness socket is gone).
+// Returns (resumed, failed, error).
 func (d *Dispatcher) Reload() (int, int, error) {
 	ctx := context.Background()
-	pending, err := d.db.Query(ctx, "select id from queue_jobs where status = 'pending' order by created_at")
+	pending, err := d.db.Query(ctx, "select id from queue_jobs where status = 'pending' and originating_router_id is not null order by created_at")
 	if err != nil {
 		return 0, 0, fmt.Errorf("dispatch reload: %w", err)
 	}
-	dead, err := d.db.Query(ctx, "select id from queue_jobs where status in ('offered', 'running') order by created_at")
+	// A pending coordinator-origin job (direct intake, L5) has no origin left to
+	// serve: its harness socket died with the process, so it fails too.
+	dead, err := d.db.Query(ctx, `
+select id from queue_jobs
+where status in ('offered', 'running') or (status = 'pending' and originating_router_id is null)
+order by created_at`)
 	if err != nil {
 		return 0, 0, fmt.Errorf("dispatch reload: %w", err)
 	}
@@ -465,6 +474,13 @@ func (d *Dispatcher) AffinityReport(routerID string, entries []poolproto.Affinit
 // the candidate index advances and the job re-offers, exactly like a bounce.
 func (d *Dispatcher) InternalReject(jobID, routerID, modelID, reason string) error {
 	return d.enqueue(dispatchOp{kind: opInternalReject, jobID: jobID, routerID: routerID, modelID: modelID, reason: reason})
+}
+
+// FailJob terminal-fails a job with the given code and message: the serving
+// router's response push broke mid-stream, or a direct intake failed between
+// its insert and Register (the job is then loaded from its row).
+func (d *Dispatcher) FailJob(jobID, code, message string) error {
+	return d.enqueue(dispatchOp{kind: opFail, jobID: jobID, code: code, message: message})
 }
 
 // FailClientDisconnected marks the job failed (D-G4): the originator gave
@@ -1204,7 +1220,10 @@ func (d *Dispatcher) applyOp(op dispatchOp) {
 	case opContEvicted:
 		d.contEvicted(op, op.errOut)
 	case opRestartFail:
-		d.restartFail(op.jobID, op.errOut)
+		d.failByID(op.jobID, codeCoordinatorRestart,
+			"coordinator restarted while the job was in flight; its lease and relay are dead (D-H2)", op.errOut)
+	case opFail:
+		d.failByID(op.jobID, op.code, op.message, op.errOut)
 	case opDropMemory:
 		d.jobs = make(map[string]*jobState)
 		d.ack(op.errOut, nil)
@@ -1417,11 +1436,9 @@ func (d *Dispatcher) complete(op dispatchOp, errOut chan error) {
 	d.recordsDone(j, pt, rt, comp.CachedTokens, tq, ts, comp.StopReason)
 	d.purgeBody(j)
 	d.upsertContinuity(j, comp)
-	if j.OriginRouter != "" {
-		env := poolproto.Event{Type: poolproto.TypeCompletion, Payload: mustJSON(comp)}
-		data, _ := json.Marshal(env)
-		d.hub.MirrorTerminal(j.OriginRouter, j.JobID, data)
-	}
+	env := poolproto.Event{Type: poolproto.TypeCompletion, Payload: mustJSON(comp)}
+	data, _ := json.Marshal(env)
+	d.hub.JobTerminal(j.OriginRouter, j.JobID, data)
 	d.logf("dispatch: job %s completed by %s (ptokens=%d rtokens=%d, %.1fs)",
 		j.JobID, short(j.ServingRouterID), pt, rt, float64(ts)/1000.0)
 }
@@ -1566,7 +1583,7 @@ limit 1`, pooldb.UUID(j.Cont.routerID), pooldb.S(j.Tag)))
 }
 
 // failJob marks the job failed, writes the records row, purges the body (D-I2),
-// and mirrors a mid_stream error envelope to the originating router (D-D6).
+// and delivers a mid_stream error envelope to the job's origin (D-D6).
 func (d *Dispatcher) failJob(j *jobState, code, message string, pt, rt, tq, ts int) {
 	if j.Status == stFailed || j.Status == stDone {
 		return
@@ -1586,16 +1603,14 @@ func (d *Dispatcher) failJob(j *jobState, code, message string, pt, rt, tq, ts i
 	d.persistStatus(j, stFailed)
 	d.records(j, false, code, pt, rt, tq, ts)
 	d.purgeBody(j)
-	if j.OriginRouter != "" {
-		env := poolproto.Event{Type: poolproto.TypeError, Payload: mustJSON(poolproto.ErrorReport{
-			JobID: j.JobID, OK: false, Stage: poolproto.StageMidStream, Code: code,
-			Message:      message,
-			PromptTokens: ptrInt(pt), ResponseTokens: ptrInt(rt),
-			ConvKey: convKeyPtr(j.ConvKey), TQueuedMS: ptrInt(tq), TServiceMS: ptrInt(ts),
-		})}
-		data, _ := json.Marshal(env)
-		d.hub.MirrorTerminal(j.OriginRouter, j.JobID, data)
-	}
+	env := poolproto.Event{Type: poolproto.TypeError, Payload: mustJSON(poolproto.ErrorReport{
+		JobID: j.JobID, OK: false, Stage: poolproto.StageMidStream, Code: code,
+		Message:      message,
+		PromptTokens: ptrInt(pt), ResponseTokens: ptrInt(rt),
+		ConvKey: convKeyPtr(j.ConvKey), TQueuedMS: ptrInt(tq), TServiceMS: ptrInt(ts),
+	})}
+	data, _ := json.Marshal(env)
+	d.hub.JobTerminal(j.OriginRouter, j.JobID, data)
 	// Router-supplied text: bound it before it reaches the log (a rogue member
 	// must not inject arbitrary log lines; the catalog caps messages at 200).
 	d.logf("dispatch: job %s failed %s (%s)", j.JobID, code, capMsg(message))
@@ -1700,17 +1715,22 @@ func (d *Dispatcher) internalReject(op dispatchOp, errOut chan error) {
 	}
 }
 
-// restartFail terminal-fails a job that was offered or running when the
-// coordinator restarted (D-H2): its lease and relay are dead. The records row,
-// the origin mirror, and the body purge run exactly as for any other terminal
-// (code coordinator_restart).
-func (d *Dispatcher) restartFail(jobID string, errOut chan error) {
+// failByID terminal-fails a job by id; the records row, the origin envelope,
+// and the body purge run exactly as for any other terminal. A job not in
+// memory - one that was offered or running when the coordinator restarted
+// (D-H2, code coordinator_restart), or a direct intake that failed before
+// Register - is loaded from its queue_jobs row.
+func (d *Dispatcher) failByID(jobID, code, message string, errOut chan error) {
 	defer d.ack(errOut, nil)
+	if j := d.jobs[jobID]; j != nil {
+		d.failJob(j, code, message, 0, 0, int(time.Since(j.CreatedAt).Milliseconds()), 0)
+		return
+	}
 	rows, err := d.db.Query(context.Background(), fmt.Sprintf(`
 select user_id, class_id, priority, status, conv_key, originating_router_id, serving_router_id, created_at
 from queue_jobs where id = %s`, pooldb.UUID(jobID)))
 	if err != nil {
-		d.ack(errOut, fmt.Errorf("dispatch restart-fail %s: %w", jobID, err))
+		d.ack(errOut, fmt.Errorf("dispatch fail %s: %w", jobID, err))
 		return
 	}
 	if len(rows) == 0 {
@@ -1724,16 +1744,14 @@ from queue_jobs where id = %s`, pooldb.UUID(jobID)))
 	}
 	created, perr := parseTS(f[7])
 	if perr != nil {
-		d.ack(errOut, fmt.Errorf("dispatch restart-fail %s: %w", jobID, perr))
+		d.ack(errOut, fmt.Errorf("dispatch fail %s: %w", jobID, perr))
 		return
 	}
 	j := &jobState{JobID: jobID, UserID: f[0], Tag: f[1], Priority: f[2],
 		ConvKey: f[4], OriginRouter: f[5], ServingRouterID: f[6],
 		Status: f[3], CreatedAt: created, UserCreatedAt: created}
 	d.jobs[jobID] = j
-	d.failJob(j, codeCoordinatorRestart,
-		"coordinator restarted while the job was in flight; its lease and relay are dead (D-H2)",
-		0, 0, int(time.Since(created).Milliseconds()), 0)
+	d.failJob(j, code, message, 0, 0, int(time.Since(created).Milliseconds()), 0)
 }
 
 func (d *Dispatcher) contEvicted(op dispatchOp, errOut chan error) {

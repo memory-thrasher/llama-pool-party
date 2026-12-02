@@ -44,6 +44,15 @@ type Server struct {
 	// pipesMu guards pipes.
 	pipesMu sync.Mutex
 	pipes   map[string]*relayPipe
+
+	// waitersMu guards waiters: the terminal slots of the held harness
+	// sockets of direct-intake (coordinator-origin) jobs, by job id.
+	waitersMu sync.Mutex
+	waiters   map[string]chan directTerminal
+
+	// keepalive is the queued-stream keepalive interval of a held harness
+	// socket (<= 15s, under pi's 30s idle timeout).
+	keepalive time.Duration
 }
 
 // New returns a Server. dataDir is where request bodies are staged while
@@ -62,6 +71,9 @@ func New(cfg config.Config, db *pooldb.DB, dataDir string, logs io.Writer) *Serv
 		dataDir: dataDir,
 		subs:    make(map[string]*session),
 		pipes:   make(map[string]*relayPipe),
+		waiters: make(map[string]chan directTerminal),
+
+		keepalive: 15 * time.Second,
 	}
 	// e2e fix: a job becomes offerable only once the origin has staged its body
 	// (catalog: "queued when the body PUT completes"). Without this the 1s sweep
@@ -96,12 +108,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /pool/classes", s.handleClasses)
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
 
-	// Direct intake (WS-20): the OpenAI-compatible read surface at the root,
-	// for a GPU-less harness (Bearer B) and the browser (Basic B). The router
+	// Direct intake (WS-20/21): the OpenAI-compatible surface at the root, for
+	// a GPU-less harness (Bearer B) and the browser (Basic B). The router
 	// serves the listing on both paths (server.cpp:182-183).
 	mux.HandleFunc("GET /models", s.handleModels)
 	mux.HandleFunc("GET /v1/models", s.handleModels)
 	mux.HandleFunc("GET /props", s.handleProps)
+	mux.HandleFunc("POST /v1/chat/completions", s.handleChatCompletions)
 
 	// Admin endpoints
 	mux.HandleFunc("POST /api/admin/users/invite", s.handleAdminInviteUser)
@@ -476,11 +489,16 @@ func (s *Server) SendEvent(routerID string, data []byte) bool {
 	return ses.push(append(append(append([]byte("data: "), data...), '\n'), '\n'))
 }
 
-// MirrorTerminal implements dispatch.RouterHub: mirror a terminal envelope
-// (completion/error) to the originating router's subscribe stream and
-// close its held-open GET /pool/jobs/{id}/response pipe (D-D6 §6b.4).
-func (s *Server) MirrorTerminal(routerID, jobID string, data []byte) {
-	s.SendEvent(routerID, data)
+// JobTerminal implements dispatch.RouterHub: deliver a terminal envelope
+// (completion/error) to the job's origin - the originating router's subscribe
+// stream, or for a coordinator-origin job the held harness socket's waiter -
+// then close the relay pipe (D-D6 §6b.4). Close-first would lose the envelope.
+func (s *Server) JobTerminal(originRouter, jobID string, data []byte) {
+	if originRouter != "" {
+		s.SendEvent(originRouter, data)
+	} else {
+		s.deliverTerminal(jobID, data)
+	}
 	s.closePipe(jobID)
 }
 

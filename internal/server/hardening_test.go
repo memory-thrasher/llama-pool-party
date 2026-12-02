@@ -20,9 +20,10 @@ import (
 
 // TestE2E_ServingDropsMidPush: frB accepts and body-pulls (the job is
 // running), then dies with a hard RST mid-push. No completion ever comes;
-// the running cap (2s in this test) must fail the job, mirror the terminal
-// error to the origin's subscribe stream, and drop the relay pipe (no leak);
-// a new job for the class is then served normally.
+// the push read error (or, as the backstop, the running cap - 2s in this
+// test) must fail the job, mirror the terminal error to the origin's
+// subscribe stream, and drop the relay pipe (no leak); a new job for the
+// class is then served normally.
 func TestE2E_ServingDropsMidPush(t *testing.T) {
 	env := newE2EWith(t, e2eOpts{runningCapMS: 2000})
 
@@ -64,8 +65,8 @@ func TestE2E_ServingDropsMidPush(t *testing.T) {
 		t.Fatal("the push never started")
 	}
 
-	// The origin's held relay closes once the cap fails the job (it was
-	// open while the push was stuck - the M1 symptom).
+	// The origin's held relay closes once the job fails (it stayed open
+	// while the push was stuck - the M1 symptom).
 	select {
 	case <-rgA.Done():
 	case <-time.After(20 * time.Second):

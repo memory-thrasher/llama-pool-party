@@ -1,14 +1,24 @@
-// Direct intake (WS-20, DESIGN-direct-intake §6.2-6.4): the OpenAI-compatible
-// read surface a GPU-less member's harness (Bearer B) or browser (Basic B)
-// uses against the coordinator root. It mirrors the router's pool-class
-// entries so the harness sees the same classes and context either way.
+// Direct intake (WS-20/21, DESIGN-direct-intake §6): the OpenAI-compatible
+// surface a GPU-less member's harness (Bearer B) or browser (Basic B) uses
+// against the coordinator root. It mirrors the router's pool-class entries and
+// its pool enqueue, so the harness sees the same classes, context, and
+// completions either way.
 package server
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"mime"
+	"mime/multipart"
 	"net/http"
 	"strings"
 	"time"
+
+	"pool-coordinator/internal/pooldb"
+	"pool-coordinator/protocol/go/poolproto"
 )
 
 // Version is the coordinator version (GET /props build_info).
@@ -112,4 +122,172 @@ func (s *Server) handleProps(w http.ResponseWriter, r *http.Request) {
 	}
 	// a concrete/unknown model: the coordinator serves no concrete models
 	writeOAIError(w, http.StatusBadRequest, "invalid_request_error", fmt.Sprintf("model '%s' not found", name))
+}
+
+// maxDirectBody caps a direct-intake body held in memory (D-DI-6, ~1M tokens).
+const maxDirectBody = 4 << 20
+
+// handleChatCompletions implements POST /v1/chat/completions (§6.1): a
+// coordinator-origin pool job for a harness with no local router. Every
+// refusal is sent before any header and stages nothing; the body reaches disk
+// only after the class resolves and the row is inserted. From Register on, the
+// held socket is the job's origin (relayDirect).
+func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
+	userID, err := s.authUser(r)
+	if err != nil {
+		writeOAIError(w, http.StatusUnauthorized, "authentication_error", "unauthorized")
+		return
+	}
+	body, err := readDirectBody(w, r)
+	if err != nil {
+		var tooBig *http.MaxBytesError
+		if errors.As(err, &tooBig) {
+			writeOAIError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request body exceeds the 4 MB limit")
+			return
+		}
+		writeOAIError(w, http.StatusBadRequest, "invalid_request_error", "could not read the request body")
+		return
+	}
+	// messages stays raw: the body is staged verbatim (its bytes are the
+	// conv_key), and a decode error is never surfaced (it can quote input).
+	var req struct {
+		Model    string            `json:"model"`
+		Stream   bool              `json:"stream"`
+		NCtx     int               `json:"n_ctx"`
+		Messages []json.RawMessage `json:"messages"`
+	}
+	if json.Unmarshal(body, &req) != nil {
+		writeOAIError(w, http.StatusBadRequest, "invalid_request_error", "request body is not a valid chat completion request")
+		return
+	}
+	if len(req.Messages) == 0 {
+		writeOAIError(w, http.StatusBadRequest, "invalid_request_error", "'messages' must be a non-empty array")
+		return
+	}
+
+	// Class resolution, the router's refusal matrix (router_validate_model,
+	// server-models.cpp:2279-2303). The raw model is echoed, never logged.
+	if req.Model == "" {
+		writeOAIError(w, http.StatusBadRequest, "invalid_request_error", "model name is missing from the request")
+		return
+	}
+	if !strings.HasPrefix(req.Model, "pool-") {
+		writeOAIError(w, http.StatusBadRequest, "invalid_request_error", fmt.Sprintf("model '%s' not found", req.Model))
+		return
+	}
+	ads, err := s.classAds(r.Context())
+	if err != nil {
+		s.logf("direct: classes query: %v", err)
+		writeOAIError(w, http.StatusBadGateway, "server_error", "pool intake failed (server_busy)")
+		return
+	}
+	tag := ""
+	for _, a := range ads {
+		if a.Tag == req.Model {
+			tag = a.Tag
+		}
+	}
+	if tag == "" {
+		writeOAIError(w, http.StatusBadRequest, "invalid_request_error", "model is not loaded")
+		return
+	}
+	// The members drained since the check: the intake's class_empty, rendered
+	// as the router does (pool-dispatch.cpp:740-757).
+	if s.classLiveMembers(r.Context(), tag) == 0 {
+		writeOAIError(w, http.StatusServiceUnavailable, "server_error",
+			fmt.Sprintf("no loaded member for class %s (a model may be loading; retry shortly)", tag))
+		return
+	}
+
+	convKey := sha256hex(string(body[:min(len(body), 8192)])) // == pool_conv_key (pool-classes.cpp:32-35)
+	ji := poolproto.JobIntake{RequestID: r.Header.Get("X-Request-Id"), Tag: tag,
+		EstPromptTokens: len(body) / 4, EstCtxNeeded: req.NCtx,
+		Priority: poolproto.PriorityLive, ConvKey: &convKey}
+	if pooldb.UUID(ji.RequestID) == "NULL" {
+		ji.RequestID = pooldb.NewUUID()
+	}
+	if err := validateJobIntake(ji); err != nil {
+		writeOAIError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
+		return
+	}
+	jobID, dup, err := s.insertDirectJob(r.Context(), userID, ji)
+	if err != nil {
+		s.logf("direct: insert job: %v", err)
+		writeOAIError(w, http.StatusBadGateway, "server_error", "pool intake failed (server_busy)")
+		return
+	}
+	if dup {
+		s.logf("direct: duplicate request_id %s for user %s (job active)", short(ji.RequestID), short(userID))
+		writeOAIError(w, http.StatusConflict, "duplicate_request", "duplicate request already accepted")
+		return
+	}
+
+	term, pipe := s.addWaiter(jobID)
+	defer s.dropWaiter(jobID)
+	defer s.closePipe(jobID)
+	if err := s.stageBody(jobID, body); err != nil {
+		s.failDirectIntake(w, jobID, "stage body", err)
+		return
+	}
+	if err := s.disp.Register(jobID); err != nil {
+		s.failDirectIntake(w, jobID, "register", err)
+		return
+	}
+	s.logf("direct: user %s tag %s -> job %s (%d bytes, est_ctx %d, stream %t)",
+		short(userID), tag, jobID, len(body), req.NCtx, req.Stream)
+	s.relayDirect(w, r, jobID, req.Stream, term, pipe)
+}
+
+// readDirectBody reads the request body into memory under the 4 MB cap. A
+// multipart (file-like) upload carries the request JSON as its first part.
+func readDirectBody(w http.ResponseWriter, r *http.Request) ([]byte, error) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxDirectBody)
+	mt, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err == nil && strings.HasPrefix(mt, "multipart/") {
+		part, err := multipart.NewReader(r.Body, params["boundary"]).NextPart()
+		if err != nil {
+			return nil, err
+		}
+		return io.ReadAll(part)
+	}
+	return io.ReadAll(r.Body)
+}
+
+// insertDirectJob inserts a coordinator-origin job (originating_router_id
+// NULL). A re-sent request_id is status-filtered, unlike the router path's
+// dedupeExisting (D-DI-1): against an active job it is a duplicate (dup=true,
+// never a second socket on a live job); against a finished one the id is
+// released and the request is served as a new job.
+func (s *Server) insertDirectJob(ctx context.Context, userID string, ji poolproto.JobIntake) (string, bool, error) {
+	for attempt := 0; attempt < 2; attempt++ {
+		jobID := pooldb.NewUUID()
+		if err := s.insertJob(ctx, userID, "", ji, jobID); err != nil {
+			return "", false, err
+		}
+		inserted, err := s.db.Count(ctx, "select count(*) from queue_jobs where id = "+pooldb.UUID(jobID))
+		if err != nil {
+			return "", false, err
+		}
+		if inserted == 1 {
+			return jobID, false, nil
+		}
+		if err := s.db.Exec(ctx, fmt.Sprintf(`
+update queue_jobs set request_id = null
+where user_id = %s and request_id = %s and status not in ('pending', 'offered', 'running')`,
+			pooldb.UUID(userID), pooldb.UUID(ji.RequestID))); err != nil {
+			return "", false, err
+		}
+	}
+	return "", true, nil
+}
+
+// failDirectIntake terminal-fails a direct job whose intake broke between its
+// insert and Register (status failed + records row + body purge, no phantom
+// pending row) and returns the router's retryable 502 (stock pi retries it).
+func (s *Server) failDirectIntake(w http.ResponseWriter, jobID, what string, err error) {
+	s.logf("direct: job %s %s: %v", jobID, what, err)
+	if ferr := s.disp.FailJob(jobID, poolproto.ErrorOther, "direct intake failed before queueing (server_busy)"); ferr != nil {
+		s.logf("direct: job %s fail after %s: %v", jobID, what, ferr)
+	}
+	writeOAIError(w, http.StatusBadGateway, "server_error", "pool intake failed (server_busy)")
 }

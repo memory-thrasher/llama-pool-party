@@ -268,32 +268,37 @@ func (s *Server) handlePutBody(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	jobsDir := filepath.Join(s.dataDir, "jobs")
-	if err := os.MkdirAll(jobsDir, 0o755); err != nil {
-		http.Error(w, "body dir: "+err.Error(), http.StatusInternalServerError)
-		return
-	}
-	partPath := filepath.Join(jobsDir, jobID+".part")
-	finalPath := filepath.Join(jobsDir, jobID)
-
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
 		http.Error(w, "read body: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
-	if err := os.WriteFile(partPath, body, 0o600); err != nil {
-		os.Remove(partPath)
-		http.Error(w, "write body: "+err.Error(), http.StatusInternalServerError)
-		return
-	}
-	if err := os.Rename(partPath, finalPath); err != nil {
-		os.Remove(partPath)
-		http.Error(w, "rename body: "+err.Error(), http.StatusInternalServerError)
+	if err := s.stageBody(jobID, body); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
 	// The job is fully queued now (status stays pending; body presence = queued).
 	s.logf("body: job %s queued (%d bytes)", jobID, len(body))
 	writeJSON(w, http.StatusOK, map[string]string{"status": "queued"})
+}
+
+// stageBody writes the job's body verbatim as its only body storage (D-I2):
+// .part, then rename, mode 0600.
+func (s *Server) stageBody(jobID string, body []byte) error {
+	jobsDir := filepath.Join(s.dataDir, "jobs")
+	if err := os.MkdirAll(jobsDir, 0o755); err != nil {
+		return fmt.Errorf("body dir: %w", err)
+	}
+	partPath := filepath.Join(jobsDir, jobID+".part")
+	if err := os.WriteFile(partPath, body, 0o600); err != nil {
+		os.Remove(partPath)
+		return fmt.Errorf("write body: %w", err)
+	}
+	if err := os.Rename(partPath, filepath.Join(jobsDir, jobID)); err != nil {
+		os.Remove(partPath)
+		return fmt.Errorf("rename body: %w", err)
+	}
+	return nil
 }
 
 // handleGetBody implements GET /pool/jobs/{id}/body (catalog §5): the serving
@@ -428,7 +433,11 @@ func (s *Server) handlePutResponse(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err := scanner.Err(); err != nil {
+		// The serving router dropped mid-push: fail the job now (the origin gets
+		// the error envelope, then the pipe closes) instead of leaving the
+		// relay open until the running cap.
 		s.logf("relay: job %s push read error: %v", jobID, err)
+		_ = s.disp.FailJob(jobID, poolproto.ErrorOther, "response push broke mid-stream (serving member dropped)")
 		return
 	}
 	w.WriteHeader(http.StatusOK)

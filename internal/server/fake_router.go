@@ -596,8 +596,8 @@ func (fr *FakeRouter) AcceptAndDieMidPush(ctx context.Context, jobID string, bod
 
 	// raw socket: advertise the full body, deliver only the first line, wait
 	// for the coordinator to relay it and block on the next read, then RST on
-	// close: the push read errors mid-body (a real mid-push drop) and the
-	// relay pipe stays open until the running cap fails the job.
+	// close: the push read errors mid-body (a real mid-push drop), which
+	// fails the job and closes the relay pipe.
 	host, portStr, err := net.SplitHostPort(strings.TrimPrefix(fr.baseURL, "http://"))
 	if err != nil {
 		return err
