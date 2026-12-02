@@ -18,6 +18,7 @@ import (
 	"os/exec"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -32,10 +33,30 @@ type e2eEnv struct {
 	srv     *Server
 	db      *pooldb.DB
 	dataDir string
-	logs    *bytes.Buffer
+	logs    *syncBuffer
 	baseURL string
 	token   string
 	drop    func()
+}
+
+// syncBuffer is the test log sink: the server logs from the HTTP handler and
+// dispatcher goroutines at once while the test reads it, so a bare
+// bytes.Buffer is a data race under -race (production logs to os.Stdout).
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (sb *syncBuffer) Write(p []byte) (int, error) {
+	sb.mu.Lock()
+	defer sb.mu.Unlock()
+	return sb.b.Write(p)
+}
+
+func (sb *syncBuffer) String() string {
+	sb.mu.Lock()
+	defer sb.mu.Unlock()
+	return sb.b.String()
 }
 
 // e2eOpts tunes the test coordinator (zero = the config defaults).
@@ -81,7 +102,7 @@ func newE2EWith(t *testing.T, opts e2eOpts) *e2eEnv {
 	}
 
 	dataDir := t.TempDir()
-	logs := &bytes.Buffer{}
+	logs := &syncBuffer{}
 	cfg := config.Config{Addr: "127.0.0.1:0", DSN: baseDSN, DataDir: dataDir, LogLevel: "info",
 		ContIdleMS: opts.contIdleMS, JobExpiryMS: opts.jobExpiryMS, RunningCapMS: opts.runningCapMS,
 		FairTopK: opts.fairTopK, FairWindowMS: opts.fairWindowMS, ParkBackoffMS: opts.parkBackoffMS,

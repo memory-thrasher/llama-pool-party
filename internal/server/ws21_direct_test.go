@@ -13,14 +13,18 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/textproto"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -565,16 +569,18 @@ func TestWS21_Ordering_StageFailure(t *testing.T) {
 }
 
 // TestWS21_Ordering_RegisterFailure: Register fails (the dispatcher is down):
-// the harness gets the retryable 502, and the row is not a phantom pending -
-// the next start terminal-fails it coordinator_restart and purges its body
-// (the dispatcher that writes the records row is the one that was down).
+// the harness gets the retryable 502, and FailJob fails too, yet the staged
+// prompt is purged at once (failDirectIntake purges the body itself, not only
+// via the dispatcher). The row is not a phantom pending - the next start
+// terminal-fails it coordinator_restart (the dispatcher that writes the
+// records row is the one that was down).
 func TestWS21_Ordering_RegisterFailure(t *testing.T) {
 	env := newE2E(t)
 	ctx := context.Background()
 	ws15Router(t, env, "ws21-reg")
 
 	dataDir := t.TempDir()
-	start := func(logs *bytes.Buffer) (*Server, string) {
+	start := func(logs *syncBuffer) (*Server, string) {
 		srv := New(config.Config{DataDir: dataDir}, env.db, dataDir, logs)
 		srv.Dispatcher().SetLogger(srv.logf)
 		srv.Dispatcher().Start(ctx)
@@ -584,7 +590,8 @@ func TestWS21_Ordering_RegisterFailure(t *testing.T) {
 		go http.Serve(ln, srv.Handler())
 		return srv, "http://" + ln.Addr().String()
 	}
-	down, url := start(&bytes.Buffer{})
+	downLogs := &syncBuffer{}
+	down, url := start(downLogs)
 	must(t, down.Dispatcher().Stop(ctx))
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url+"/v1/chat/completions",
@@ -599,8 +606,18 @@ func TestWS21_Ordering_RegisterFailure(t *testing.T) {
 		t.Fatalf("register failure -> %d %s", res.StatusCode, b)
 	}
 	jobID := directJobID(t, env, ctx)
+	// the body was staged (Register is reached only after stageBody), FailJob
+	// failed (dispatcher stopped), and still no prompt is left on disk
+	if l := downLogs.String(); !strings.Contains(l, "direct: job "+jobID+" register: ") ||
+		!strings.Contains(l, "direct: job "+jobID+" fail after register: ") {
+		t.Fatalf("want a register failure then a FailJob failure in the logs:\n%s", l)
+	}
+	assertBodyPurged(t, dataDir, jobID)
+	if st, err := env.db.FirstString(ctx, "select status from queue_jobs where id = "+pooldb.UUID(jobID)); err != nil || st != "pending" {
+		t.Fatalf("row status before restart = %q (%v), want pending (FailJob could not run)", st, err)
+	}
 
-	up, _ := start(&bytes.Buffer{})
+	up, _ := start(&syncBuffer{})
 	t.Cleanup(func() { _ = up.Dispatcher().Stop(context.Background()) })
 	resumed, failed, err := up.Dispatcher().Reload()
 	must(t, err)
@@ -610,8 +627,296 @@ func TestWS21_Ordering_RegisterFailure(t *testing.T) {
 	waitFailed(t, env, ctx, jobID, 10*time.Second)
 	assertOneRecord(t, env, ctx, jobID, "f", "coordinator_restart", "live", "", "")
 	assertBodyPurged(t, dataDir, jobID)
-	t.Logf("register failure -> %d %s; next start: row %s failed coordinator_restart, body purged",
+	t.Logf("register failure -> %d %s; FailJob failed too, body purged at once (row still pending); next start: row %s failed coordinator_restart",
 		res.StatusCode, strings.TrimSpace(string(b)), short(jobID))
+}
+
+// TestWS21_Ordering_ConfirmFailure: the insert committed but its confirm
+// failed (a DB error): the row is terminal-failed (failed + records row, no
+// phantom pending that sweep never expires), the harness gets the retryable
+// 502, and a retry with the same X-Request-Id is served as a new job instead
+// of 409 duplicate_request until the next restart.
+func TestWS21_Ordering_ConfirmFailure(t *testing.T) {
+	env := newE2E(t)
+	ctx := context.Background()
+	fr := ws15Router(t, env, "ws21-cnf")
+	var calls atomic.Int32
+	env.srv.confirmInsert = func(cctx context.Context, jobID string) (int, error) {
+		if calls.Add(1) == 1 {
+			return 0, errors.New("injected confirm failure after the insert committed")
+		}
+		return env.srv.confirmDirectInsert(cctx, jobID)
+	}
+	canary := makeCanary40(t)
+	rid := map[string]string{"X-Request-Id": pooldb.NewUUID()}
+	body := chatBody("pool-text-md", true, canary)
+
+	res := harnessPost(ctx, env, body, rid)
+	must(t, res.err)
+	if res.status != http.StatusBadGateway || res.body != `{"error":{"code":502,"message":"pool intake failed (server_busy)","type":"server_error"}}`+"\n" {
+		t.Fatalf("confirm failure -> %d %s", res.status, res.body)
+	}
+	job1 := directJobID(t, env, ctx)
+	waitFailed(t, env, ctx, job1, 10*time.Second)
+	st, err := env.db.FirstString(ctx, "select status from queue_jobs where id = "+pooldb.UUID(job1))
+	must(t, err)
+	if st != "failed" {
+		t.Fatalf("job status = %q, want failed (no phantom pending)", st)
+	}
+	assertOneRecord(t, env, ctx, job1, "f", poolproto.ErrorOther, "live", "", "")
+	assertNoHeldState(t, env, job1)
+	t.Logf("confirm failure -> %d; row %s failed, records error_code other", res.status, short(job1))
+
+	// the retry with the same request_id: released (the row is terminal), served
+	ch := harnessAsync(ctx, env, body, rid)
+	of := nextOffer(t, fr, ctx, 15*time.Second)
+	if of.JobID == job1 {
+		t.Fatal("retry attached to the failed job")
+	}
+	must(t, fr.AcceptAndServe(ctx, of.JobID, len(body), "", append(childSSE("served"), "data: [DONE]", "")))
+	res = waitHarness(t, ch, 15*time.Second)
+	if res.status != http.StatusOK || sseContent(t, res.body) != "served" {
+		t.Fatalf("retry after the confirm failure -> %d %s", res.status, res.body)
+	}
+	waitRecord(t, env, ctx, of.JobID, 10*time.Second)
+	assertBodyPurged(t, env.dataDir, of.JobID)
+	assertCanaryAbsentInLogs(t, env, canary)
+	assertCanaryAbsentInDB(t, env, ctx, canary)
+	assertCanaryAbsentInDir(t, env.dataDir, canary)
+	t.Logf("retry with the same X-Request-Id -> %d, new job %s served", res.status, short(of.JobID))
+}
+
+// TestWS21_Ordering_AbortDuringIntake: the harness aborts after the insert
+// committed, before the confirm ran. The intake runs on a context the client
+// cannot cancel, so the confirm still succeeds, the job is registered, and
+// the attached relay sees the disconnect: the row ends failed
+// client_disconnected with its body purged, not a phantom pending row.
+func TestWS21_Ordering_AbortDuringIntake(t *testing.T) {
+	env := newE2E(t)
+	ctx := context.Background()
+	ws15Router(t, env, "ws21-abort")
+	actx, abort := context.WithCancel(ctx)
+	inserted := make(chan string, 1)
+	env.srv.confirmInsert = func(cctx context.Context, jobID string) (int, error) {
+		inserted <- jobID
+		abort()
+		// let net/http see the disconnect: on the request's own context the
+		// confirm would now fail with context canceled
+		select {
+		case <-cctx.Done():
+		case <-time.After(500 * time.Millisecond):
+		}
+		return env.srv.confirmDirectInsert(cctx, jobID)
+	}
+	ch := harnessAsync(actx, env, chatBody("pool-text-md", true, "abort mid-intake"), nil)
+	var jobID string
+	select {
+	case jobID = <-inserted:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the intake never reached the confirm")
+	}
+	if res := <-ch; res.err == nil {
+		t.Fatalf("the aborted harness got a response: %d %s", res.status, res.body)
+	}
+	waitFailed(t, env, ctx, jobID, 15*time.Second)
+	assertOneRecord(t, env, ctx, jobID, "f", poolproto.ErrorClientDisconnected, "live", "", "")
+	assertBodyPurged(t, env.dataDir, jobID)
+	waitNoHeldState(t, env, jobID, 5*time.Second)
+	t.Logf("abort between insert and confirm -> row %s failed client_disconnected, body purged", short(jobID))
+}
+
+// waitNoHeldState waits for the handler's deferred cleanup (the waiter is
+// dropped when the handler returns, just after the terminal).
+func waitNoHeldState(t *testing.T, env *e2eEnv, jobID string, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		env.srv.pipesMu.Lock()
+		_, pipe := env.srv.pipes[jobID]
+		env.srv.pipesMu.Unlock()
+		env.srv.waitersMu.Lock()
+		_, waiter := env.srv.waiters[jobID]
+		env.srv.waitersMu.Unlock()
+		if !pipe && !waiter {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("job %s left held state behind (pipe=%v waiter=%v)", jobID, pipe, waiter)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// TestWS21_CrashWindowSweep: the §10 crash-window canary (§8). A coordinator
+// died mid-stage (a direct job's prompt in jobs/<id>.part, never renamed) and
+// between terminals and their purges (a body with no row, a body of a failed
+// row). The next start's sweep, before Reload, removes all three, so the
+// canary is nowhere in the data dir or the logs. It keeps the body of a
+// pending router-origin job, which Reload resumes.
+func TestWS21_CrashWindowSweep(t *testing.T) {
+	env := newE2E(t)
+	ctx := context.Background()
+	fr := ws15Router(t, env, "ws21-crash")
+	userID, err := env.srv.authToken(ctx, env.token)
+	must(t, err)
+	canary := makeCanary40(t)
+	prompt := chatBody("pool-text-md", true, canary)
+	jobsDir := filepath.Join(env.dataDir, "jobs")
+	must(t, os.MkdirAll(jobsDir, 0o755))
+	newRow := func(routerID string) string {
+		convKey := sha256hex("crash " + routerID)
+		ji := poolproto.JobIntake{RequestID: pooldb.NewUUID(), Tag: "pool-text-md", EstPromptTokens: 10,
+			Priority: poolproto.PriorityLive, ConvKey: &convKey}
+		jobID := pooldb.NewUUID()
+		must(t, env.srv.insertJob(ctx, userID, routerID, ji, jobID))
+		return jobID
+	}
+
+	// the crash window: the direct job's row is in, its prompt is in .part,
+	// and the process died before the rename
+	crashed := newRow("")
+	partPath := filepath.Join(jobsDir, crashed+".part")
+	must(t, os.WriteFile(partPath, prompt, 0o600))
+	// died between a terminal and its purge: a body with no row, a body of a
+	// failed row
+	orphan := pooldb.NewUUID()
+	must(t, os.WriteFile(filepath.Join(jobsDir, orphan), prompt, 0o600))
+	finished := newRow("")
+	must(t, env.db.Exec(ctx, "update queue_jobs set status = 'failed' where id = "+pooldb.UUID(finished)))
+	must(t, os.WriteFile(filepath.Join(jobsDir, finished), prompt, 0o600))
+	// a queued router-origin job: its body must survive for Reload
+	queued := newRow(fr.ID())
+	liveBody := []byte("WS21-CRASH-LIVE-BODY")
+	must(t, os.WriteFile(filepath.Join(jobsDir, queued), liveBody, 0o600))
+
+	// the restart: a fresh coordinator on the same DB and data dir, via Run
+	logs := &syncBuffer{}
+	up := New(config.Config{DataDir: env.dataDir}, env.db, env.dataDir, logs)
+	rctx, stop := context.WithCancel(ctx)
+	ran := make(chan error, 1)
+	go func() { ran <- up.Run(rctx, "127.0.0.1:0") }()
+	t.Cleanup(func() {
+		stop()
+		<-ran
+		_ = up.Dispatcher().Stop(context.Background())
+	})
+	deadline := time.Now().Add(10 * time.Second)
+	for !strings.Contains(logs.String(), "dispatch: startup reload:") {
+		if time.Now().After(deadline) {
+			t.Fatalf("the restart never reached its reload:\n%s", logs.String())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	for _, p := range []string{partPath, filepath.Join(jobsDir, orphan), filepath.Join(jobsDir, finished)} {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Fatalf("%s survived the restart sweep (%v)", filepath.Base(p), err)
+		}
+	}
+	if b, err := os.ReadFile(filepath.Join(jobsDir, queued)); err != nil || !bytes.Equal(b, liveBody) {
+		t.Fatalf("the queued job's body did not survive the sweep: %q %v", b, err)
+	}
+	assertCanaryAbsentInDir(t, env.dataDir, canary)
+	assertCanaryAbsentInDB(t, env, ctx, canary)
+	l := logs.String()
+	if strings.Contains(l, canary) {
+		t.Fatalf("canary in the restarted coordinator's logs:\n%s", l)
+	}
+	if !strings.Contains(l, "body sweep: removed 1 .part file(s), 2 orphaned body file(s)") ||
+		!strings.Contains(l, "dispatch: startup reload: 1 resumed, 1 coordinator_restart") {
+		t.Fatalf("want the sweep (1 .part, 2 orphans) then the reload (1 resumed, 1 failed):\n%s", l)
+	}
+	// the crashed job's row is no phantom pending either: Reload failed it
+	waitFailed(t, env, ctx, crashed, 10*time.Second)
+	assertOneRecord(t, env, ctx, crashed, "f", "coordinator_restart", "live", "", "")
+	t.Logf("restart sweep: .part (canary) + no-row body + failed-row body removed, queued body kept; logs:\n%s", l)
+}
+
+// multipartBody is a multipart (file-like) upload carrying reqJSON as its
+// first part and trailer as a second part, with the matching Content-Type.
+func multipartBody(t *testing.T, reqJSON, trailer []byte) ([]byte, map[string]string) {
+	t.Helper()
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	h := textproto.MIMEHeader{}
+	h.Set("Content-Disposition", `form-data; name="request"; filename="request.json"`)
+	h.Set("Content-Type", "application/json")
+	p, err := mw.CreatePart(h)
+	must(t, err)
+	_, err = p.Write(reqJSON)
+	must(t, err)
+	f, err := mw.CreateFormField("trailer")
+	must(t, err)
+	_, err = f.Write(trailer)
+	must(t, err)
+	must(t, mw.Close())
+	return buf.Bytes(), map[string]string{"Content-Type": mw.FormDataContentType()}
+}
+
+// TestWS21_Multipart: a multipart upload carries the request JSON as its
+// first part. (a) It is served: exactly the first part is staged, pulled and
+// keyed (conv_key), and the trailing part is drained and discarded. (b) The
+// request is drained to EOF, so a queued stream:false harness that
+// disconnects (no keepalive write to fail) is detected and fails the job
+// client_disconnected. (c) The drain stays under the 4 MB cap: a trailing
+// part past it is 413 with no row.
+func TestWS21_Multipart(t *testing.T) {
+	env := newE2E(t)
+	ctx := context.Background()
+	fr := ws15Router(t, env, "ws21-mp")
+
+	// (a) served
+	reqJSON := chatBody("pool-text-md", false, "multipart hello")
+	body, hdr := multipartBody(t, reqJSON, []byte("a trailing part, discarded"))
+	ch := harnessAsync(ctx, env, body, hdr)
+	of := nextOffer(t, fr, ctx, 15*time.Second)
+	if of.ConvKey == nil || *of.ConvKey != sha256hex(string(reqJSON)) {
+		t.Fatalf("offer conv_key = %v, want the first part's hash", of.ConvKey)
+	}
+	blob := `{"object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"mp ok"},"finish_reason":"stop"}]}`
+	must(t, fr.AcceptAndServe(ctx, of.JobID, len(reqJSON), "", []string{blob})) // pulled body == the first part
+	res := waitHarness(t, ch, 15*time.Second)
+	if res.status != http.StatusOK || res.header.Get("Content-Type") != "application/json" || res.body != blob {
+		t.Fatalf("multipart -> %d %s %s", res.status, res.header.Get("Content-Type"), res.body)
+	}
+	waitRecord(t, env, ctx, of.JobID, 10*time.Second)
+	assertOneRecord(t, env, ctx, of.JobID, "t", "", "live", "", "")
+	assertBodyPurged(t, env.dataDir, of.JobID)
+	t.Logf("(a) multipart served: staged %d bytes (the first part of %d), reply %s", len(reqJSON), len(body), res.body)
+
+	// (b) a queued stream:false harness disconnects. The 1 MB trailing part is
+	// past the 256 KB net/http discards by itself at the first response write
+	// (maxPostHandlerReadBytes), so only the handler's drain reaches EOF.
+	dctx, cancel := context.WithCancel(ctx)
+	body, hdr = multipartBody(t, chatBody("pool-text-md", false, "multipart gone early"), bytes.Repeat([]byte("t"), 1<<20))
+	ch = harnessAsync(dctx, env, body, hdr)
+	jobID := nextOffer(t, fr, ctx, 15*time.Second).JobID
+	time.Sleep(200 * time.Millisecond)
+	start := time.Now()
+	cancel()
+	<-ch
+	waitFailed(t, env, ctx, jobID, 10*time.Second)
+	assertOneRecord(t, env, ctx, jobID, "f", poolproto.ErrorClientDisconnected, "live", "", "")
+	assertBodyPurged(t, env.dataDir, jobID)
+	waitNoHeldState(t, env, jobID, 5*time.Second)
+	t.Logf("(b) queued multipart stream:false disconnect -> failed client_disconnected after %s", time.Since(start).Truncate(time.Millisecond))
+
+	// (c) a trailing part past the cap (bounded: an undrained upload would be
+	// queued and held, not refused)
+	body, hdr = multipartBody(t, chatBody("pool-text-md", false, "small first part"), bytes.Repeat([]byte("x"), maxDirectBody))
+	cctx, ccancel := context.WithTimeout(ctx, 15*time.Second)
+	defer ccancel()
+	res = harnessPost(cctx, env, body, hdr)
+	must(t, res.err)
+	if res.status != http.StatusRequestEntityTooLarge || !strings.Contains(res.body, "exceeds the 4 MB limit") {
+		t.Fatalf("multipart over the cap -> %d %s", res.status, truncate([]byte(res.body), 300))
+	}
+	n, err := env.db.Count(ctx, "select count(*) from queue_jobs")
+	must(t, err)
+	if n != 2 {
+		t.Fatalf("queue_jobs rows = %d, want 2 (the over-cap upload stages nothing)", n)
+	}
+	t.Logf("(c) multipart over the cap (%d bytes) -> %d", len(body), res.status)
 }
 
 // TestWS21_Ordering_TerminalBeforeAttach: a terminal that lands between

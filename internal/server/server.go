@@ -12,8 +12,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"os"
@@ -53,6 +55,11 @@ type Server struct {
 	// keepalive is the queued-stream keepalive interval of a held harness
 	// socket (<= 15s, under pi's 30s idle timeout).
 	keepalive time.Duration
+
+	// confirmInsert is the post-insert confirm of a direct-intake job
+	// (confirmDirectInsert); a field so a test can fail it after the insert
+	// committed.
+	confirmInsert func(ctx context.Context, jobID string) (int, error)
 }
 
 // New returns a Server. dataDir is where request bodies are staged while
@@ -75,6 +82,7 @@ func New(cfg config.Config, db *pooldb.DB, dataDir string, logs io.Writer) *Serv
 
 		keepalive: 15 * time.Second,
 	}
+	s.confirmInsert = s.confirmDirectInsert
 	// e2e fix: a job becomes offerable only once the origin has staged its body
 	// (catalog: "queued when the body PUT completes"). Without this the 1s sweep
 	// can offer the job before the body PUT lands, and the PUT then 409s.
@@ -191,6 +199,9 @@ func (w *statusWriter) Flush() {
 // starts here and stops on shutdown.
 func (s *Server) Run(ctx context.Context, addr string) error {
 	s.disp.SetLogger(s.logf)
+	// DESIGN-direct-intake §8: the crash-window body sweep runs before Reload,
+	// while nothing can be staging.
+	s.sweepBodies(ctx)
 	s.disp.Start(ctx)
 	// D-H2: the queue is durable - pending jobs resume the offer loop after a
 	// restart (their bodies are on disk), in-flight jobs terminal-fail.
@@ -277,6 +288,82 @@ func (s *Server) logf(format string, args ...any) {
 // storage, and it is deleted on completion/failure/expiry.
 func (s *Server) purgeBody(ctx context.Context, jobID string) error {
 	return os.Remove(filepath.Join(s.dataDir, "jobs", jobID))
+}
+
+// sweepBodies is the startup crash-window body sweep (DESIGN-direct-intake
+// §8, D-I2). A process that died between a stage's .part write and its
+// rename, or between a job's terminal and its purge, left a prompt body that
+// no live job owns and no terminal will purge. Every *.part goes (no stage
+// survives the process), and so does every body whose queue_jobs row is
+// missing or terminal. Bodies of pending/offered/running rows stay for Reload
+// (resume, or a coordinator_restart terminal that purges them). If the status
+// query fails, those bodies stay too; the .part files are removed anyway.
+func (s *Server) sweepBodies(ctx context.Context) {
+	dir := filepath.Join(s.dataDir, "jobs")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if !errors.Is(err, fs.ErrNotExist) {
+			s.logf("body sweep: %v", err)
+		}
+		return
+	}
+	parts, orphans := 0, 0
+	var ids []string
+	for _, e := range entries {
+		switch name := e.Name(); {
+		case e.IsDir():
+		case strings.HasSuffix(name, ".part"):
+			if s.sweepRemove(dir, name) {
+				parts++
+			}
+		default:
+			ids = append(ids, name)
+		}
+	}
+	if active, err := s.activeJobIDs(ctx, ids); err != nil {
+		s.logf("body sweep: job status query: %v (bodies kept)", err)
+	} else {
+		for _, id := range ids {
+			if !active[strings.ToLower(id)] && s.sweepRemove(dir, id) {
+				orphans++
+			}
+		}
+	}
+	s.logf("body sweep: removed %d .part file(s), %d orphaned body file(s)", parts, orphans)
+}
+
+// activeJobIDs returns which of ids name a pending, offered or running
+// queue_jobs row (lowercase ids). A name that is not a uuid has no row.
+func (s *Server) activeJobIDs(ctx context.Context, ids []string) (map[string]bool, error) {
+	active := make(map[string]bool)
+	var lits []string
+	for _, id := range ids {
+		if l := pooldb.UUID(id); l != "NULL" {
+			lits = append(lits, l)
+		}
+	}
+	if len(lits) == 0 {
+		return active, nil
+	}
+	rows, err := s.db.Query(ctx, "select id from queue_jobs where status in ('pending', 'offered', 'running') and id in ("+
+		strings.Join(lits, ", ")+")")
+	if err != nil {
+		return nil, err
+	}
+	for _, row := range rows {
+		active[strings.ToLower(row)] = true
+	}
+	return active, nil
+}
+
+// sweepRemove deletes one file of the body dir; the error is logged by name
+// (a job id), never by content.
+func (s *Server) sweepRemove(dir, name string) bool {
+	if err := os.Remove(filepath.Join(dir, name)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		s.logf("body sweep: %v", err)
+		return false
+	}
+	return true
 }
 
 // --- auth helpers ---------------------------------------------------------

@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"mime"
 	"mime/multipart"
 	"net/http"
@@ -210,8 +211,21 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeOAIError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
-	jobID, dup, err := s.insertDirectJob(r.Context(), userID, ji)
+	// From the insert to Register the intake runs on a context the client
+	// cannot cancel: an abort mid-intake must not fail a query after the row
+	// committed and strand it as a phantom pending row (sweep never expires an
+	// unregistered row; the status-filtered dedupe would 409 every retry). The
+	// disconnect is handled once the relay attaches (relayDirect's
+	// r.Context().Done() arm fails the job client_disconnected).
+	ictx := context.WithoutCancel(r.Context())
+	jobID, dup, err := s.insertDirectJob(ictx, userID, ji)
 	if err != nil {
+		if jobID != "" {
+			// the insert may have committed: terminal-fail it (a missing row
+			// is a no-op), no phantom pending
+			s.failDirectIntake(ictx, w, jobID, "insert", err)
+			return
+		}
 		s.logf("direct: insert job: %v", err)
 		writeOAIError(w, http.StatusBadGateway, "server_error", "pool intake failed (server_busy)")
 		return
@@ -226,11 +240,11 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	defer s.dropWaiter(jobID)
 	defer s.closePipe(jobID)
 	if err := s.stageBody(jobID, body); err != nil {
-		s.failDirectIntake(w, jobID, "stage body", err)
+		s.failDirectIntake(ictx, w, jobID, "stage body", err)
 		return
 	}
 	if err := s.disp.Register(jobID); err != nil {
-		s.failDirectIntake(w, jobID, "register", err)
+		s.failDirectIntake(ictx, w, jobID, "register", err)
 		return
 	}
 	s.logf("direct: user %s tag %s -> job %s (%d bytes, est_ctx %d, stream %t)",
@@ -248,7 +262,19 @@ func readDirectBody(w http.ResponseWriter, r *http.Request) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		return io.ReadAll(part)
+		body, err := io.ReadAll(part)
+		if err != nil {
+			return nil, err
+		}
+		// Drain the rest (closing boundary, any later part) to EOF, still
+		// under the cap: net/http starts the background read that cancels
+		// r.Context() on a disconnect only once the body hit EOF, and its own
+		// discard at the first response write stops at 256 KB, so a larger
+		// undrained remainder never sees its queued harness leave.
+		if _, err := io.Copy(io.Discard, r.Body); err != nil {
+			return nil, err
+		}
+		return body, nil
 	}
 	return io.ReadAll(r.Body)
 }
@@ -258,15 +284,19 @@ func readDirectBody(w http.ResponseWriter, r *http.Request) ([]byte, error) {
 // dedupeExisting (D-DI-1): against an active job it is a duplicate (dup=true,
 // never a second socket on a live job); against a finished one the id is
 // released and the request is served as a new job.
+//
+// An insert or confirm error also returns the attempted job id: the insert
+// may have committed (the confirm failed, or the commit's reply was lost), so
+// the caller must terminal-fail that id (FailJob is a no-op on a missing row).
 func (s *Server) insertDirectJob(ctx context.Context, userID string, ji poolproto.JobIntake) (string, bool, error) {
 	for attempt := 0; attempt < 2; attempt++ {
 		jobID := pooldb.NewUUID()
 		if err := s.insertJob(ctx, userID, "", ji, jobID); err != nil {
-			return "", false, err
+			return jobID, false, err
 		}
-		inserted, err := s.db.Count(ctx, "select count(*) from queue_jobs where id = "+pooldb.UUID(jobID))
+		inserted, err := s.confirmInsert(ctx, jobID)
 		if err != nil {
-			return "", false, err
+			return jobID, false, err
 		}
 		if inserted == 1 {
 			return jobID, false, nil
@@ -281,13 +311,25 @@ where user_id = %s and request_id = %s and status not in ('pending', 'offered', 
 	return "", true, nil
 }
 
+// confirmDirectInsert counts the row of a just-inserted direct job: 1 = it
+// landed, 0 = its request_id conflicted (the Server.confirmInsert default).
+func (s *Server) confirmDirectInsert(ctx context.Context, jobID string) (int, error) {
+	return s.db.Count(ctx, "select count(*) from queue_jobs where id = "+pooldb.UUID(jobID))
+}
+
 // failDirectIntake terminal-fails a direct job whose intake broke between its
 // insert and Register (status failed + records row + body purge, no phantom
 // pending row) and returns the router's retryable 502 (stock pi retries it).
-func (s *Server) failDirectIntake(w http.ResponseWriter, jobID, what string, err error) {
+// The body is also purged here directly: the server owns the body path and
+// the purge is idempotent, so a FailJob that fails too (dispatcher stopping,
+// a DB blip) does not leave the staged prompt on disk until the next start.
+func (s *Server) failDirectIntake(ctx context.Context, w http.ResponseWriter, jobID, what string, err error) {
 	s.logf("direct: job %s %s: %v", jobID, what, err)
 	if ferr := s.disp.FailJob(jobID, poolproto.ErrorOther, "direct intake failed before queueing (server_busy)"); ferr != nil {
 		s.logf("direct: job %s fail after %s: %v", jobID, what, ferr)
+	}
+	if perr := s.purgeBody(ctx, jobID); perr != nil && !errors.Is(perr, fs.ErrNotExist) {
+		s.logf("direct: job %s purge after %s: %v", jobID, what, perr)
 	}
 	writeOAIError(w, http.StatusBadGateway, "server_error", "pool intake failed (server_busy)")
 }
