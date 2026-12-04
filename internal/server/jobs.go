@@ -605,7 +605,7 @@ type memberAd struct {
 // (GET /models, GET /props), so the harness and the routers never diverge.
 func (s *Server) classAds(ctx context.Context) ([]classAd, error) {
 	rows, err := s.db.Query(ctx, `
-select cm.class_id, rm.n_ctx, rm.busy_slots, rm.n_slots, r.router_name, rm.model_id
+select cm.class_id, rm.n_ctx, rm.busy_slots, rm.n_slots, rm.model_id, r.router_name
 from class_members cm
 join router_models rm on rm.router_id = cm.router_id and rm.model_id = cm.model_id
 join routers r on r.id = cm.router_id and r.deleted_at is null
@@ -663,9 +663,16 @@ where status in ('pending','offered') group by class_id`)
 			order = append(order, tag)
 		}
 		a.count++
-		a.members = append(a.members, memberAd{
-			RouterName: f[4], ModelID: f[5], BusySlots: busy, NSlots: slots,
-		})
+		// router_name is member-chosen and may contain commas, so it is
+		// selected last and its tail re-joined; model_id is a fixed id with
+		// no commas and stays the split anchor (F7).
+			routerName := f[5]
+			if len(f) > 6 {
+				routerName = strings.Join(f[5:], ",")
+			}
+			a.members = append(a.members, memberAd{
+				RouterName: routerName, ModelID: f[4], BusySlots: busy, NSlots: slots,
+			})
 		a.sum += n
 		a.sumsq += n * n
 		if a.count == 1 || n < a.min {

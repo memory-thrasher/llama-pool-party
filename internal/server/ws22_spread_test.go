@@ -42,6 +42,22 @@ func rawPoolReq(t *testing.T, baseURL, token, routerID, method, path string, bod
 	return resp.StatusCode
 }
 
+// assertNoOffer fails if a work_offer reaches fr within dur - the proof that a
+// member with a slot already spoken for is NOT offered a second job.
+func assertNoOffer(t *testing.T, fr *FakeRouter, ctx context.Context, dur time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(dur)
+	for time.Now().Before(deadline) {
+		ev, err := fr.NextEvent(ctx, time.Until(deadline))
+		if err != nil {
+			return // timed out with no offer: pass
+		}
+		if ev.Type == poolproto.TypeWorkOffer {
+			t.Fatalf("unexpected work_offer while a job was in flight (over-offer)")
+		}
+	}
+}
+
 // TestWS22_Spread_LoadDominates: the freer member is picked even when the
 // busier one is far faster (spread-first: load dominates speed, owner decision
 // 2026-12-02). fr-a is 2/3 busy at ~100 t/s; fr-b is 1/2 busy at ~10 t/s.
@@ -157,42 +173,77 @@ func TestWS22_NoOveroffer(t *testing.T) {
 	body2 := []byte(`WS22-NOOVER-2-` + strings.Repeat("m", 512))
 	job1, err := frA.Intake(ctx, pooldb.NewUUID(), "pool-text-md", 128, 4096, nil, body1)
 	must(t, err)
-	// First job offered to the only member; hold it in flight (accepted, not
-	// completed) so the slot is busy before any capacity event.
+	// First job offered to the only member. It is now stOffered: its slot is
+	// spoken for, but the fork has not yet bumped busy_slots (it does that only
+	// when the job starts serving) - this is the accept window the coordinator
+	// must cover itself.
 	of1 := nextOffer(t, frA, ctx, 15*time.Second)
 	if of1.JobID != job1 {
 		t.Fatalf("first offer job = %s, want %s", of1.JobID, job1)
 	}
-	must(t, frA.AcceptAndHold(ctx, of1.JobID))
 
-	// Second job: the member is already busy (effective_busy >= n_slots), so it
-	// must be parked, not offered a second time.
+	// Second job, in before any capacity event: effective_busy =
+	// busy_slots(0) + pendingOffers(1) = 1 >= n_slots(1), so the member must
+	// NOT be offered a second job.
 	job2, err := frA.Intake(ctx, pooldb.NewUUID(), "pool-text-md", 128, 4096, nil, body2)
 	must(t, err)
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		st, err := env.db.FirstString(ctx, "select status from queue_jobs where id = "+pooldb.UUID(job2))
-		if err == nil && st == "pending" {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("job2 status = %q (err %v), want parked/pending (not over-offered)", st, err)
-		}
-		time.Sleep(100 * time.Millisecond)
+	assertNoOffer(t, frA, ctx, 3*time.Second)
+	if st, err := env.db.FirstString(ctx, "select status from queue_jobs where id = "+pooldb.UUID(job2)); err == nil && st != "pending" {
+		t.Fatalf("job2 status = %q, want pending (parked, not over-offered)", st)
 	}
-	// The member must still hold exactly one job (busy=1), not two.
-	rows, err := env.db.Query(ctx, "select busy_slots from router_models where router_id = "+pooldb.UUID(frA.ID()))
+
+	// Resolve job1 (the slot frees when it finishes; busy_slots was never bumped
+	// in the fake, so it is already 0) - job2 must now be offered.
+	must(t, frA.AcceptAndServe(ctx, job1, len(body1), "",
+		[]string{`{"choices":[{"delta":{"content":"n"}}]}`, "data: [DONE]"}))
+	waitRecord(t, env, ctx, job1, 15*time.Second)
+	of2 := nextOffer(t, frA, ctx, 15*time.Second)
+	if of2.JobID != job2 {
+		t.Fatalf("after job1 resolved, offer = %s, want the parked job2 %s", of2.JobID, job2)
+	}
+	must(t, frA.AcceptAndServe(ctx, job2, len(body2), "",
+		[]string{`{"choices":[{"delta":{"content":"m"}}]}`, "data: [DONE]"}))
+	waitRecord(t, env, ctx, job2, 15*time.Second)
+}
+
+// TestWS22_CrossModel_SameRouter: router1 hosts two models on different GPUs
+// (the 27B and the 4B), each parallel-1. One model's in-flight job must not
+// block the other model on the same router - effective busy is per
+// (router, model), not per router. Under a per-router count the second model's
+// job would be parked while its GPU is idle.
+func TestWS22_CrossModel_SameRouter(t *testing.T) {
+	env := newE2E(t)
+	ctx := context.Background()
+	frA := NewFakeRouter(env.baseURL, env.token, "fr-a", "fake-a")
+	frA.LoadModel("m-md", []string{"pool-text-md"}, 32768, 1, 0, poolproto.ModelLoaded)
+	frA.LoadModel("m-xs", []string{"pool-image-text-xs"}, 32768, 1, 0, poolproto.ModelLoaded)
+	must(t, frA.Connect(ctx))
+	must(t, frA.PostCapacity(ctx, []poolproto.ModelEntry{{
+		ModelID: "m-md", Tags: []string{"pool-text-md"}, NCtx: 32768, NSlots: 1, BusySlots: 0, Status: poolproto.ModelLoaded, VramMB: intPtr(16000),
+	}, {
+		ModelID: "m-xs", Tags: []string{"pool-image-text-xs"}, NCtx: 32768, NSlots: 1, BusySlots: 0, Status: poolproto.ModelLoaded, VramMB: intPtr(4000),
+	}}))
+
+	bodyMD := []byte(`WS22-XMODEL-MD-` + strings.Repeat("a", 512))
+	bodyXS := []byte(`WS22-XMODEL-XS-` + strings.Repeat("b", 512))
+	jobMD, err := frA.Intake(ctx, pooldb.NewUUID(), "pool-text-md", 128, 4096, nil, bodyMD)
 	must(t, err)
-	if len(rows) != 1 {
-		t.Fatalf("router_models rows = %d, want 1", len(rows))
+	// Offer jobMD and leave it in flight (stOffered): its slot is spoken for, but
+	// on the other model (m-md), not m-xs.
+	ofMD := nextOffer(t, frA, ctx, 15*time.Second)
+	if ofMD.JobID != jobMD {
+		t.Fatalf("md offer job = %s, want %s", ofMD.JobID, jobMD)
 	}
-	var busy int
-	if _, err := fmt.Sscanf(strings.Split(rows[0], ",")[0], "%d", &busy); err != nil {
-		t.Fatalf("busy parse: %v", err)
+
+	// The other model on the same router is offered its job - its GPU is idle.
+	// Under a per-router count (jobMD's offer) this would be parked.
+	jobXS, err := frA.Intake(ctx, pooldb.NewUUID(), "pool-image-text-xs", 128, 4096, nil, bodyXS)
+	must(t, err)
+	ofXS := nextOffer(t, frA, ctx, 15*time.Second)
+	if ofXS.JobID != jobXS {
+		t.Fatalf("xs offer job = %s, want the cross-model job %s (blocked by the other model)", ofXS.JobID, jobXS)
 	}
-	if busy > 1 {
-		t.Fatalf("member busy_slots = %d, want <= 1 (over-offer)", busy)
-	}
+	_ = ofMD
 }
 
 // TestWS22_Members: GET /pool/classes carries a members[] array per class with
@@ -306,6 +357,15 @@ values (gen_random_uuid(), %s, 'default', %s)`,
 	}
 	if st := rawPoolReq(t, env.baseURL, token2, r1.ID(), "POST", "/pool/jobs", []byte(`{}`)); st != http.StatusForbidden {
 		t.Errorf("user2 intake (foreign router) = %d, want 403", st)
+	}
+	// body PUT and subscribe - the two remaining sites where the ownership gate
+	// was added. Subscribe is the worst hole: it would take over the real
+	// router's offer stream. Both must 403 for a foreign router id.
+	if st := rawPoolReq(t, env.baseURL, token2, r1.ID(), "PUT", "/pool/jobs/"+of.JobID+"/body", body); st != http.StatusForbidden {
+		t.Errorf("user2 body PUT (foreign router) = %d, want 403", st)
+	}
+	if st := rawPoolReq(t, env.baseURL, token2, r1.ID(), "GET", "/pool/subscribe", nil); st != http.StatusForbidden {
+		t.Errorf("user2 subscribe (foreign router) = %d, want 403", st)
 	}
 	_ = jobID
 }

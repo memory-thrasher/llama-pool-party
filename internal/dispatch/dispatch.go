@@ -55,6 +55,12 @@ const (
 	stDone    = "done"
 )
 
+// offerPendingWindow bounds how long a lost offer (the router never answers) keeps
+// its member's slot out of the effective-busy count. Generous for a local router
+// to accept; after it the member is offered again (the fork's no_slot is the
+// backstop against a late-accepted stranded offer).
+const offerPendingWindow = 30 * time.Second
+
 // codePreToken is the error/records code for the overflow terminal
 // (DISP-RESIDUAL-1): the prompt exceeded every candidate's context.
 const codePreToken = "pre_token"
@@ -92,6 +98,7 @@ type jobState struct {
 	CurrentCandidate string // router offered to, awaiting decision
 	CandidateModel   string
 	ServingRouterID  string
+	OfferedAt        time.Time // when the current offer was made (freshness bound for pendingOffers)
 
 	// passCands caches the candidate list for the current offer pass. It is
 	// captured once when the pass starts (CandidateIdx 0) and reused as the
@@ -909,20 +916,19 @@ select router_id, model_id, response_tokens, t_service_ms from (
 // free slot). The continuity hint (D-E2/D-E3) is applied after, by
 // frontContHint, and is unchanged.
 func (d *Dispatcher) rankSpread(j *jobState) {
-	active := d.activeJobs()
+	pending := d.pendingOffers()
 	speeds := d.measuredSpeeds(j.candidatePairs())
 	var out []candidate
 	for _, c := range j.passCands {
-		// effective busy = the more of the reported busy_slots and the jobs
-		// this coordinator has placed on the router (offered or running, not
-		// yet terminal). The reported value lags the accept window: the fork
-		// bumps req_count, and thus busy_slots, only once the job is served.
-		// The in-flight count covers that gap. The max is always >= the true
-		// slot usage, so it never over-offers.
-		eff := c.busySlots
-		if active[c.routerID] > eff {
-			eff = active[c.routerID]
-		}
+		// effective busy = the reported busy_slots PLUS this coordinator's own
+		// offers to (router, model) not yet reflected in it. The fork bumps
+		// req_count (hence busy_slots) only once the job starts serving
+		// (stRunning); while it is stOffered the slot is already spoken for, so
+		// adding it - not taking the max - is what keeps a burst from landing two
+		// jobs on one parallel-1 member. Keyed per (router, model) so one model's
+		// in-flight job does not block another model on the same router (router1
+		// hosts the 27B and the 4B on different GPUs).
+		eff := c.busySlots + pending[c.routerID+"/"+c.modelID]
 		c.effBusy = eff
 		if eff >= c.nSlots {
 			continue // this member has no free slot
@@ -955,18 +961,30 @@ func (d *Dispatcher) rankSpread(j *jobState) {
 	j.passCands = out
 }
 
-// activeJobs returns, per router, the number of jobs this coordinator has
-// placed on it (offered or running, not yet terminal). It is the source of
-// truth for the accept window the reported busy_slots has not yet reflected.
-func (d *Dispatcher) activeJobs() map[string]int {
+// pendingOffers returns, per (router, model), the number of jobs this
+// coordinator has offered to that member that are not yet reflected in the
+// reported busy_slots. A job is stOffered from the moment it is offered until
+// it starts serving (stRunning); the fork bumps req_count - and thus busy_slots
+// - only on that transition, so the stOffered jobs are exactly the offers whose
+// slot consumption the router has not yet reported. Keyed per (router, model) so
+// one model's in-flight job does not block another model on the same router. Only
+// offers made within offerPendingWindow count: a lost offer (router never
+// answers) stops holding the member's slot out after the window, instead of
+// until job expiry.
+func (d *Dispatcher) pendingOffers() map[string]int {
+	now := time.Now()
 	out := map[string]int{}
 	for _, j := range d.jobs {
-		if j.ServingRouterID == "" {
+		if j.ServingRouterID == "" || j.CandidateModel == "" {
 			continue
 		}
-		if j.Status == stOffered || j.Status == stRunning {
-			out[j.ServingRouterID]++
+		if j.Status != stOffered {
+			continue
 		}
+		if j.OfferedAt.IsZero() || now.Sub(j.OfferedAt) > offerPendingWindow {
+			continue // stale/lost offer: stop counting it
+		}
+		out[j.ServingRouterID+"/"+j.CandidateModel]++
 	}
 	return out
 }
@@ -1149,6 +1167,7 @@ func (d *Dispatcher) offerNext(j *jobState) {
 		j.CandidateModel = c.modelID
 		j.ServingRouterID = c.routerID
 		j.Status = stOffered
+		j.OfferedAt = time.Now() // freshness bound for pendingOffers (lost-offer window)
 		j.LeaseExpiresAt = time.Time{}
 		j.NextOfferAt = time.Time{}
 		j.AcceptedAt = time.Time{} // fresh offer: not accepted yet
