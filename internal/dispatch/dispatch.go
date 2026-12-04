@@ -935,7 +935,12 @@ func (d *Dispatcher) rankSpread(j *jobState) {
 		// landed yet. The max keeps a job already in busy_slots from being double-
 		// counted. Keyed per (router, model) so one model's job does not block
 		// another model on the same router (router1 hosts the 27B and the 4B on
-		// different GPUs).
+		// different GPUs). Known residual (final review, low): on a multi-slot
+		// member where busy_slots already holds OTHER traffic and a second job is
+		// in the running gap, max() under-counts by one, so the extra offer can
+		// queue inside the child instead of going to a free GPU; the fork's live
+		// no_slot backstops it. Not reachable on the owner's A7 burst (idle
+		// fleet, no local traffic).
 		f := inflight[c.routerID+"/"+c.modelID]
 		eff := f.offered + c.busySlots
 		if f.running > c.busySlots {
