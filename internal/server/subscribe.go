@@ -31,7 +31,9 @@ func (s *Server) handleSubscribe(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad router id", http.StatusBadRequest)
 		return
 	}
-	s.routerMustOwn(w, r, userID, routerID)
+	if !s.routerMustOwn(w, r, userID, routerID) {
+		return
+	}
 	// the three calls above are the psql-per-query phase (no connection
 	// pool); a slow host can blow the router's 60s subscribe deadline here
 	if d := time.Since(start); d > time.Second {

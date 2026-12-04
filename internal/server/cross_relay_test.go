@@ -17,15 +17,16 @@ import (
 func TestCrossRelay_BigResponse(t *testing.T) {
 	env := newE2E(t)
 	// frA: free slot in the coordinator's view but scripted to reject with
-	// no_slot (the D-D3 race). Largest ctx -> offered first; its rejection
-	// reason is asserted (review M2).
+	// no_slot (the D-D3 race). Same free-slot count as fr-b, largest ctx ->
+	// offered first under spread-first (equal busy/free, then n_ctx desc); its
+	// rejection reason is asserted (review M2).
 	frA := NewFakeRouter(env.baseURL, env.token, "fr-a", "fake-a")
 	frA.LoadModel("md-a", []string{"pool-text-md"}, 131072, 1, 0, poolproto.ModelLoaded)
 	cr := &countingReject{}
 	frA.SetPolicy(cr)
 	must(t, frA.Connect(context.Background()))
 	frB := NewFakeRouter(env.baseURL, env.token, "fr-b", "fake-b")
-	frB.LoadModel("md-b", []string{"pool-text-md"}, 32768, 2, 0, poolproto.ModelLoaded)
+	frB.LoadModel("md-b", []string{"pool-text-md"}, 32768, 1, 0, poolproto.ModelLoaded)
 	frB.SetPolicy(AcceptPolicy{})
 	must(t, frB.Connect(context.Background()))
 	ctx := context.Background()

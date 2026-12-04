@@ -48,7 +48,9 @@ func (s *Server) handleIntake(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad router id", http.StatusBadRequest)
 		return
 	}
-	s.routerMustOwn(w, r, userID, routerID)
+	if !s.routerMustOwn(w, r, userID, routerID) {
+		return
+	}
 
 	var ji poolproto.JobIntake
 	if err := json.NewDecoder(r.Body).Decode(&ji); err != nil {
@@ -244,7 +246,9 @@ func (s *Server) handlePutBody(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad router id", http.StatusBadRequest)
 		return
 	}
-	s.routerMustOwn(w, r, userID, routerID)
+	if !s.routerMustOwn(w, r, userID, routerID) {
+		return
+	}
 
 	jobID := r.PathValue("id")
 	job, ok := s.jobRow(r.Context(), jobID)
@@ -305,7 +309,7 @@ func (s *Server) stageBody(jobID string, body []byte) error {
 // router pulls the stored body after offer_accept. 404 if the job is unknown,
 // expired, or not served by this router (D-D2 phase 2).
 func (s *Server) handleGetBody(w http.ResponseWriter, r *http.Request) {
-	_, err := s.authUser(r)
+	userID, err := s.authUser(r)
 	if err != nil {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
@@ -313,6 +317,12 @@ func (s *Server) handleGetBody(w http.ResponseWriter, r *http.Request) {
 	routerID, err := s.routerFromHeader(r)
 	if err != nil {
 		http.Error(w, "bad router id", http.StatusBadRequest)
+		return
+	}
+	// A-sec: the calling user must own the calling router. Without this, a
+	// member holding a peer's router_id + a job id that that router serves
+	// could read the stored prompt body (cross-tenant disclosure).
+	if !s.routerMustOwn(w, r, userID, routerID) {
 		return
 	}
 
@@ -370,7 +380,7 @@ func (s *Server) handleGetBody(w http.ResponseWriter, r *http.Request) {
 // each line in-memory to the originating router's held-open GET .../response.
 // It never stores or logs the bytes (D-I4).
 func (s *Server) handlePutResponse(w http.ResponseWriter, r *http.Request) {
-	_, err := s.authUser(r)
+	userID, err := s.authUser(r)
 	if err != nil {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
@@ -378,6 +388,12 @@ func (s *Server) handlePutResponse(w http.ResponseWriter, r *http.Request) {
 	routerID, err := s.routerFromHeader(r)
 	if err != nil {
 		http.Error(w, "bad router id", http.StatusBadRequest)
+		return
+	}
+	// A-sec: the calling user must own the calling router. Without this, a
+	// member holding a peer's router_id + a job id that that router serves
+	// could push bytes into the other user's client response stream.
+	if !s.routerMustOwn(w, r, userID, routerID) {
 		return
 	}
 
@@ -558,6 +574,7 @@ func (s *Server) handleClasses(w http.ResponseWriter, r *http.Request) {
 			"idle": a.Idle,
 			"serving": a.MemberCount - a.Idle,
 			"queued": a.Queued,
+			"members": a.Members,
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"protocol": 1, "classes": out})
@@ -569,6 +586,18 @@ type classAd struct {
 	MemberCount, MinCtx, MaxCtx int
 	AdvertisedCtx               int // min(round(avg + pop_std), max)
 	Available, Idle, Queued     int
+	Members                     []memberAd
+}
+
+// memberAd is one member of a class (per router/model). No router_id: it is
+// not in the dashboard for members, and a peer's router_id + a job id is one
+// half of the body/response ownership gate (A-sec). The fleet page renders a
+// slot bar per member from busy/n.
+type memberAd struct {
+	RouterName string `json:"router_name"`
+	ModelID    string `json:"model_id"`
+	BusySlots  int    `json:"busy_slots"`
+	NSlots     int    `json:"n_slots"`
 }
 
 // classAds computes the class advertisement state, sorted by tag. It is the
@@ -576,12 +605,12 @@ type classAd struct {
 // (GET /models, GET /props), so the harness and the routers never diverge.
 func (s *Server) classAds(ctx context.Context) ([]classAd, error) {
 	rows, err := s.db.Query(ctx, `
-select cm.class_id, rm.n_ctx, rm.busy_slots, rm.n_slots
+select cm.class_id, rm.n_ctx, rm.busy_slots, rm.n_slots, r.router_name, rm.model_id
 from class_members cm
 join router_models rm on rm.router_id = cm.router_id and rm.model_id = cm.model_id
 join routers r on r.id = cm.router_id and r.deleted_at is null
 where rm.status = 'loaded'
-order by cm.class_id, rm.n_ctx`)
+order by cm.class_id, rm.n_ctx, r.router_name`)
 	if err != nil {
 		return nil, err
 	}
@@ -606,13 +635,14 @@ where status in ('pending','offered') group by class_id`)
 	// Aggregate per class.
 	type agg struct {
 		count, min, max, sum, sumsq int
-		available, idle int
+		available, idle             int
+		members                     []memberAd
 	}
 	classes := map[string]*agg{}
 	var order []string
 	for _, row := range rows {
 		f := strings.Split(row, ",")
-		if len(f) < 4 {
+		if len(f) < 6 {
 			continue
 		}
 		tag := f[0]
@@ -633,6 +663,9 @@ where status in ('pending','offered') group by class_id`)
 			order = append(order, tag)
 		}
 		a.count++
+		a.members = append(a.members, memberAd{
+			RouterName: f[4], ModelID: f[5], BusySlots: busy, NSlots: slots,
+		})
 		a.sum += n
 		a.sumsq += n * n
 		if a.count == 1 || n < a.min {
@@ -667,7 +700,8 @@ where status in ('pending','offered') group by class_id`)
 		}
 		out = append(out, classAd{Tag: tag, MemberCount: a.count,
 			MinCtx: a.min, MaxCtx: a.max, AdvertisedCtx: advertised,
-			Available: a.available, Idle: a.idle, Queued: queued[tag]})
+			Available: a.available, Idle: a.idle, Queued: queued[tag],
+			Members: a.members})
 	}
 	return out, nil
 }

@@ -197,13 +197,15 @@ func TestWS10_Reload_PendingReOffer(t *testing.T) {
 
 // TestWS10_Reload_InFlightFails: jobs offered or running at the simulated
 // restart terminal-fail with coordinator_restart, mirrored to the origin,
-// bodies purged, records rows written (D-H2).
+// bodies purged, records rows written (D-H2). The member has 2 slots so two
+// jobs can be in flight at once (spread-first would not offer a second job to
+// a single free slot).
 func TestWS10_Reload_InFlightFails(t *testing.T) {
 	env := newE2E(t)
 	ctx := context.Background()
 
 	frA := NewFakeRouter(env.baseURL, env.token, "ws10-rf-a", "ws10-rf-a")
-	frA.LoadModel("md-a", []string{"pool-text-md"}, 32768, 1, 0, poolproto.ModelLoaded)
+	frA.LoadModel("md-a", []string{"pool-text-md"}, 32768, 2, 0, poolproto.ModelLoaded)
 	frA.SetPolicy(AcceptPolicy{})
 	must(t, frA.Connect(ctx))
 

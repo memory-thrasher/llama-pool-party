@@ -790,15 +790,16 @@ type candidate struct {
 	routerID, routerName, modelID string
 	nCtx, nSlots, busySlots       int
 	vramMB                         int // model file size in MB (0 = unknown)
+	speed                          float64 // measured tokens/s for (router, model); 0 = unmeasured
+	effBusy                        int // reported busy_slots + in-flight offers (rankSpread)
 }
 
-// selectCandidates returns the ordered, connected, de-duplicated candidates for j:
-// loaded models on connected routers of the class with a free slot and enough
-// context (D-D1/D-D3/D-D4). Ordered fastest-first (owner default): the
-// smallest footprint (vram_mb, the model file size ~ params x quant; unknown
-// ranks last), then context headroom, then router name for determinism.
-// Measured speed re-ranks the list once more (rankBySpeed). Excluded models
-// (for this user, D-F1) are skipped.
+// selectCandidates returns the connected, de-duplicated candidates for j:
+// loaded models on connected routers of the class with enough context
+// (D-D1/D-D3/D-D4). The SQL keeps the reported-free-slot rows (busy_slots <
+// n_slots) as a superset pre-filter; rankSpread applies the exact
+// effective-busy filter and the spread-first ordering (owner decision
+// 2026-12-02). Excluded models (for this user, D-F1) are skipped.
 func (d *Dispatcher) selectCandidates(j *jobState) []candidate {
 	rows, err := d.db.Query(context.Background(), fmt.Sprintf(`
 select rm.router_id, r.router_name, rm.model_id, rm.n_ctx, rm.n_slots, rm.busy_slots, rm.vram_mb
@@ -843,23 +844,26 @@ order by (rm.vram_mb is null) asc, rm.vram_mb asc, rm.n_ctx desc, r.router_name 
 	return out
 }
 
-// measuredSpeeds returns the median tokens/s per model from recent clean
-// records (the pool's own token timings). A model without usable history
-// (no completed job, or nothing with a real response) is absent from the map.
-func (d *Dispatcher) measuredSpeeds(modelIDs []string) map[string]float64 {
-	if len(modelIDs) == 0 {
+// measuredSpeeds returns the median tokens/s per (router, model) from recent
+// clean records (the pool's own token timings). Speed is per (router, model),
+// not per model: two copies of the same 27B on different GPUs can run at very
+// different speeds, and the spread-first comparator needs the per-copy value.
+// The map key is "routerID/modelID". A (router, model) without usable history
+// (no completed job, or nothing with a real response) is absent.
+func (d *Dispatcher) measuredSpeeds(pairs []string) map[string]float64 {
+	if len(pairs) == 0 {
 		return nil
 	}
-	in := make([]string, 0, len(modelIDs))
-	for _, id := range modelIDs {
-		in = append(in, pooldb.S(id))
+	in := make([]string, 0, len(pairs))
+	for _, p := range pairs {
+		in = append(in, pooldb.S(p))
 	}
 	rows, err := d.db.Query(context.Background(), fmt.Sprintf(`
-select model_id, response_tokens, t_service_ms from (
-  select model_id, response_tokens, t_service_ms,
-         row_number() over (partition by model_id order by created_at desc) as rn
+select router_id, model_id, response_tokens, t_service_ms from (
+  select router_id, model_id, response_tokens, t_service_ms,
+         row_number() over (partition by router_id, model_id order by created_at desc) as rn
   from records
-  where model_id in (%s) and ok and response_tokens >= 16 and t_service_ms > 0
+  where (router_id::text || '/' || model_id) in (%s) and ok and response_tokens >= 16 and t_service_ms > 0
 ) t where rn <= 16`, strings.Join(in, ", ")))
 	if err != nil {
 		d.logf("dispatch: measured speeds query: %v", err)
@@ -868,49 +872,112 @@ select model_id, response_tokens, t_service_ms from (
 	vals := map[string][]float64{}
 	for _, row := range rows {
 		f := strings.Split(row, ",")
-		if len(f) < 3 {
+		if len(f) < 4 {
 			continue
 		}
-		tok, err1 := strconv.ParseInt(f[1], 10, 64)
-		ms, err2 := strconv.ParseInt(f[2], 10, 64)
+		if f[0] == "NULL" {
+			continue // no router recorded: cannot attribute a per-router speed
+		}
+		tok, err1 := strconv.ParseInt(f[2], 10, 64)
+		ms, err2 := strconv.ParseInt(f[3], 10, 64)
 		if err1 != nil || err2 != nil || ms <= 0 {
 			continue
 		}
-		vals[f[0]] = append(vals[f[0]], float64(tok)/float64(ms)*1000.0)
+		vals[f[0]+"/"+f[1]] = append(vals[f[0]+"/"+f[1]], float64(tok)/float64(ms)*1000.0)
 	}
 	out := map[string]float64{}
-	for model, vs := range vals {
+	for key, vs := range vals {
 		sort.Float64s(vs)
-		out[model] = vs[len(vs)/2] // median: robust to one hot or cold run
+		out[key] = vs[len(vs)/2] // median: robust to one hot or cold run
 	}
 	return out
 }
 
-// rankBySpeed reorders passCands fastest-first (owner default): candidates
-// with a measured tokens/s history come first, ordered by speed; the rest
-// keep the SQL footprint order (smallest file ~ params x quant first). A
-// measurement is a fact, the footprint a guess, so measured members lead.
-func (d *Dispatcher) rankBySpeed(j *jobState) {
-	ids := make([]string, 0, len(j.passCands))
+// rankSpread reorders passCands spread-first (owner decision 2026-12-02):
+// the least-busy member first, so a burst of jobs lands one per free slot
+// across the GPUs instead of piling on the fastest. One fixed-order
+// comparator (transitive; keys compose in this order):
+//  1. effective busy slots ascending (reported busy_slots + in-flight offers
+//     not yet reflected in a capacity event - see effBusy),
+//  2. most free slots descending (n_slots - effective busy),
+//  3. measured tokens/s per (router, model) descending, unmeasured last
+//     within equal busy/free (a fact leads a guess),
+//  4. smallest footprint (vram_mb, nulls last) ascending,
+//  5. most context (n_ctx) descending,
+//  6. router name ascending (determinism).
+// Candidates whose effective busy already reaches n_slots are dropped (no
+// free slot). The continuity hint (D-E2/D-E3) is applied after, by
+// frontContHint, and is unchanged.
+func (d *Dispatcher) rankSpread(j *jobState) {
+	active := d.activeJobs()
+	speeds := d.measuredSpeeds(j.candidatePairs())
+	var out []candidate
 	for _, c := range j.passCands {
-		ids = append(ids, c.modelID)
+		// effective busy = the more of the reported busy_slots and the jobs
+		// this coordinator has placed on the router (offered or running, not
+		// yet terminal). The reported value lags the accept window: the fork
+		// bumps req_count, and thus busy_slots, only once the job is served.
+		// The in-flight count covers that gap. The max is always >= the true
+		// slot usage, so it never over-offers.
+		eff := c.busySlots
+		if active[c.routerID] > eff {
+			eff = active[c.routerID]
+		}
+		c.effBusy = eff
+		if eff >= c.nSlots {
+			continue // this member has no free slot
+		}
+		c.speed = speeds[c.routerID+"/"+c.modelID]
+		out = append(out, c)
 	}
-	speeds := d.measuredSpeeds(ids)
-	if len(speeds) == 0 {
-		return
-	}
-	var with, without []candidate
-	for _, c := range j.passCands {
-		if _, ok := speeds[c.modelID]; ok {
-			with = append(with, c)
-		} else {
-			without = append(without, c)
+	sort.SliceStable(out, func(i, k int) bool {
+		a, b := out[i], out[k]
+		if a.effBusy != b.effBusy {
+			return a.effBusy < b.effBusy
+		}
+		if af, bf := a.nSlots-a.effBusy, b.nSlots-b.effBusy; af != bf {
+			return af > bf
+		}
+		if a.speed != b.speed {
+			return a.speed > b.speed
+		}
+		if av, bv := a.vramMB == 0, b.vramMB == 0; av != bv {
+			return bv // the non-null one leads (nulls last)
+		}
+		if a.vramMB != 0 && a.vramMB != b.vramMB {
+			return a.vramMB < b.vramMB
+		}
+		if a.nCtx != b.nCtx {
+			return a.nCtx > b.nCtx
+		}
+		return a.routerName < b.routerName
+	})
+	j.passCands = out
+}
+
+// activeJobs returns, per router, the number of jobs this coordinator has
+// placed on it (offered or running, not yet terminal). It is the source of
+// truth for the accept window the reported busy_slots has not yet reflected.
+func (d *Dispatcher) activeJobs() map[string]int {
+	out := map[string]int{}
+	for _, j := range d.jobs {
+		if j.ServingRouterID == "" {
+			continue
+		}
+		if j.Status == stOffered || j.Status == stRunning {
+			out[j.ServingRouterID]++
 		}
 	}
-	sort.SliceStable(with, func(i, k int) bool {
-		return speeds[with[i].modelID] > speeds[with[k].modelID]
-	})
-	j.passCands = append(with, without...)
+	return out
+}
+
+// candidatePairs is the "routerID/modelID" list for measuredSpeeds.
+func (j *jobState) candidatePairs() []string {
+	out := make([]string, 0, len(j.passCands))
+	for _, c := range j.passCands {
+		out = append(out, c.routerID+"/"+c.modelID)
+	}
+	return out
 }
 
 // hasMembers reports whether the class has any loaded member on a connected
@@ -1049,15 +1116,16 @@ func (d *Dispatcher) offerNext(j *jobState) {
 		return
 	}
 	// e2e fix: cache the candidate list for the pass instead of re-selecting on
-	// every rejection. The list is ordered fastest-first (footprint then
-	// headroom); re-selecting per rejection changes its size/order as routers'
-	// live connectivity fluctuates (a long-poll router disconnects each time it
-	// receives an offer), which left the index pointing past the end of a
-	// shorter list so the next member was silently skipped (cross-member
-	// never dispatched). Capturing once keeps the index stable for the pass.
+	// every rejection. The list is ordered spread-first (least busy, then free
+	// slots, then speed); re-selecting per rejection changes its size/order as
+	// routers' live connectivity and slot occupancy fluctuate (a long-poll router
+	// disconnects each time it receives an offer), which left the index pointing
+	// past the end of a shorter list so the next member was silently skipped
+	// (cross-member never dispatched). Capturing once keeps the index stable for
+	// the pass.
 	if j.passCands == nil {
 		j.passCands = d.selectCandidates(j)
-		d.rankBySpeed(j) // fastest-first: measured tokens/s where history exists
+		d.rankSpread(j) // spread-first: least busy, then free slots, then speed
 		d.frontContHint(j) // D-E2/D-E3: hinted router to the front of the list
 	}
 	// Catalog 3.3: the offer that fronts the hinted router is marked "skip"

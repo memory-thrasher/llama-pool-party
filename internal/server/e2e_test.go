@@ -376,22 +376,24 @@ func TestE2E_OriginTemplateHash_Offer(t *testing.T) {
 	waitRecord(t, env, ctx, jobID2, 15*time.Second)
 }
 
-// TestE2E_Bounce_SecondAccepts: the first candidate (largest ctx) rejects
-// with no_slot; the coordinator parks it and the second candidate accepts and
+// TestE2E_Bounce_SecondAccepts: the first candidate (largest ctx, equal free
+// slots so the n_ctx tie-break keeps it first under spread-first) rejects with
+// no_slot; the coordinator parks it and the second candidate accepts and
 // completes.
 func TestE2E_Bounce_SecondAccepts(t *testing.T) {
 	env := newE2E(t)
 
-	// frA: free, rejects. Largest ctx -> first candidate.
+	// frA: free, rejects. Largest ctx, same free-slot count as fr-b -> first
+	// candidate (spread-first: equal busy/free, then n_ctx desc).
 	frA := NewFakeRouter(env.baseURL, env.token, "fr-a", "fake-a")
 	frA.LoadModel("md-a", []string{"pool-text-md"}, 262144, 1, 0, poolproto.ModelLoaded)
 	cr := &countingReject{}
 	frA.SetPolicy(cr)
 	must(t, frA.Connect(context.Background()))
 
-	// frB: free, accepts.
+	// frB: free, accepts. Smaller ctx, same free-slot count -> second candidate.
 	frB := NewFakeRouter(env.baseURL, env.token, "fr-b", "fake-b")
-	frB.LoadModel("md-b", []string{"pool-text-md"}, 131072, 2, 0, poolproto.ModelLoaded)
+	frB.LoadModel("md-b", []string{"pool-text-md"}, 131072, 1, 0, poolproto.ModelLoaded)
 	frB.SetPolicy(AcceptPolicy{})
 	must(t, frB.Connect(context.Background()))
 
@@ -518,10 +520,10 @@ func servedByRouterID(t *testing.T, env *e2eEnv, ctx context.Context, jobID stri
 	return strings.Split(rows[0], ",")[0]
 }
 
-// TestE2E_FastestFirst_Footprint: two free members of one class, no measured
-// history; the smaller footprint (model file ~ params x quant) is offered
-// first (owner default: the fastest matching model).
-func TestE2E_FastestFirst_Footprint(t *testing.T) {
+// TestE2E_SpreadFirst_Footprint: two free members of one class, equal load,
+// no measured history; the smaller footprint (model file ~ params x quant) is
+// the tie-breaker offered first (spread-first, owner decision 2026-12-02).
+func TestE2E_SpreadFirst_Footprint(t *testing.T) {
 	env := newE2E(t)
 	ctx := context.Background()
 	frA := NewFakeRouter(env.baseURL, env.token, "fr-a", "fake-a") // the big model
@@ -560,11 +562,11 @@ func TestE2E_FastestFirst_Footprint(t *testing.T) {
 	}
 }
 
-// TestE2E_FastestFirst_Measured: the same two members, but the big model has
-// a measured history that is faster than the small model's; the measurement
-// is a fact, the footprint a guess, so the measured-fast big member is
-// offered first.
-func TestE2E_FastestFirst_Measured(t *testing.T) {
+// TestE2E_SpreadFirst_Measured: the same two free members, but the big model
+// (fr-a) has a measured history faster than the small model's (fr-b); speed
+// decides within equal busy/free, and a measurement is a fact the footprint
+// a guess, so the measured-fast big member is offered first.
+func TestE2E_SpreadFirst_Measured(t *testing.T) {
 	env := newE2E(t)
 	ctx := context.Background()
 	frA := NewFakeRouter(env.baseURL, env.token, "fr-a", "fake-a") // big, measured fast
@@ -582,15 +584,16 @@ func TestE2E_FastestFirst_Measured(t *testing.T) {
 		NCtx: 32768, NSlots: 1, BusySlots: 0, Status: poolproto.ModelLoaded, VramMB: intPtr(3000),
 	}}))
 
-	// Measured history: big-a ~100 tokens/s, small-b ~10 tokens/s.
+	// Measured history (per router, so the per-(router, model) speed is
+	// attributed): fr-a/big-a ~100 tokens/s, fr-b/small-b ~10 tokens/s.
 	must(t, env.db.Exec(ctx, fmt.Sprintf(`
-insert into records (job_id, model_id, response_tokens, t_service_ms, ok)
-values (%s, 'big-a', 200, 2000, true),
-       (%s, 'big-a', 190, 1900, true),
-       (%s, 'small-b', 100, 10000, true),
-       (%s, 'small-b', 95, 9500, true)`,
-		pooldb.UUID(pooldb.NewUUID()), pooldb.UUID(pooldb.NewUUID()),
-		pooldb.UUID(pooldb.NewUUID()), pooldb.UUID(pooldb.NewUUID()))))
+insert into records (job_id, router_id, model_id, response_tokens, t_service_ms, ok)
+values (%s, %s, 'big-a', 200, 2000, true),
+       (%s, %s, 'big-a', 190, 1900, true),
+       (%s, %s, 'small-b', 100, 10000, true),
+       (%s, %s, 'small-b', 95, 9500, true)`,
+		pooldb.UUID(pooldb.NewUUID()), pooldb.UUID(frA.ID()), pooldb.UUID(pooldb.NewUUID()), pooldb.UUID(frA.ID()),
+		pooldb.UUID(pooldb.NewUUID()), pooldb.UUID(frB.ID()), pooldb.UUID(pooldb.NewUUID()), pooldb.UUID(frB.ID()))))
 
 	body := []byte(`WS06-FF-MEASURED-` + strings.Repeat("g", 512))
 	jobID, err := frA.Intake(ctx, pooldb.NewUUID(), "pool-text-md", 128, 4096, nil, body)

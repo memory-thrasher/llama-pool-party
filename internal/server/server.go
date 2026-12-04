@@ -457,14 +457,18 @@ func (s *Server) routerFromHeader(r *http.Request) (string, error) {
 }
 
 // routerMustOwn requires the router row to belong to the token's user
-// (the router<->user binding lives in routers.owner_id, D-H2).
-func (s *Server) routerMustOwn(w http.ResponseWriter, r *http.Request, userID, routerID string) {
+// (the router<->user binding lives in routers.owner_id, D-H2). Returns true
+// to proceed; on a foreign router it writes the 403 and returns false, so
+// the caller MUST return immediately (A-sec: a 403 the caller ignores leaves
+// the operation running against another user's router).
+func (s *Server) routerMustOwn(w http.ResponseWriter, r *http.Request, userID, routerID string) bool {
 	n, err := s.db.FirstBool(r.Context(), fmt.Sprintf(
 		"select 1 from routers where id = %s and owner_id = %s", pooldb.UUID(routerID), pooldb.UUID(userID)))
 	if err != nil || !n {
 		http.Error(w, "router does not belong to token's owner", http.StatusForbidden)
-		return
+		return false
 	}
+	return true
 }
 
 // maxSessionBuf caps the per-session envelope deque.
