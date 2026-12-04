@@ -809,7 +809,7 @@ type candidate struct {
 // 2026-12-02). Excluded models (for this user, D-F1) are skipped.
 func (d *Dispatcher) selectCandidates(j *jobState) []candidate {
 	rows, err := d.db.Query(context.Background(), fmt.Sprintf(`
-select rm.router_id, r.router_name, rm.model_id, rm.n_ctx, rm.n_slots, rm.busy_slots, rm.vram_mb
+select rm.router_id, rm.model_id, rm.n_ctx, rm.n_slots, rm.busy_slots, rm.vram_mb, r.router_name
 from class_members cm
 join router_models rm on rm.router_id = cm.router_id and rm.model_id = cm.model_id
 join routers r on r.id = cm.router_id and r.deleted_at is null
@@ -834,11 +834,18 @@ order by (rm.vram_mb is null) asc, rm.vram_mb asc, rm.n_ctx desc, r.router_name 
 		if len(f) < 7 {
 			continue
 		}
-		c := candidate{
-			routerID: f[0], routerName: f[1], modelID: f[2],
-			nCtx: atoiCell(f[3]), nSlots: atoiCell(f[4]), busySlots: atoiCell(f[5]),
-			vramMB: atoiCell(f[6]),
-		}
+		// router_name is member-chosen and may contain commas, so it is
+		// selected last and its tail re-joined; the fixed-id columns stay the
+		// split anchors (F7).
+			routerName := f[6]
+			if len(f) > 7 {
+				routerName = strings.Join(f[6:], ",")
+			}
+			c := candidate{
+				routerID: f[0], modelID: f[1],
+				nCtx: atoiCell(f[2]), nSlots: atoiCell(f[3]), busySlots: atoiCell(f[4]),
+				vramMB: atoiCell(f[5]), routerName: routerName,
+			}
 		if !d.hub.Connected(c.routerID) {
 			continue
 		}
@@ -916,19 +923,24 @@ select router_id, model_id, response_tokens, t_service_ms from (
 // free slot). The continuity hint (D-E2/D-E3) is applied after, by
 // frontContHint, and is unchanged.
 func (d *Dispatcher) rankSpread(j *jobState) {
-	pending := d.pendingOffers()
+	inflight := d.memberInflight()
 	speeds := d.measuredSpeeds(j.candidatePairs())
 	var out []candidate
 	for _, c := range j.passCands {
-		// effective busy = the reported busy_slots PLUS this coordinator's own
-		// offers to (router, model) not yet reflected in it. The fork bumps
-		// req_count (hence busy_slots) only once the job starts serving
-		// (stRunning); while it is stOffered the slot is already spoken for, so
-		// adding it - not taking the max - is what keeps a burst from landing two
-		// jobs on one parallel-1 member. Keyed per (router, model) so one model's
-		// in-flight job does not block another model on the same router (router1
-		// hosts the 27B and the 4B on different GPUs).
-		eff := c.busySlots + pending[c.routerID+"/"+c.modelID]
+		// effective busy = offered + max(busy_slots, running). busy_slots
+		// already includes local traffic and any of our jobs the router has
+		// already reported; `offered` adds the jobs it has not (still stOffered);
+		// `running` covers the short window after the body pull where our job is
+		// stRunning but the fork's req_count bump (hence busy_slots) has not
+		// landed yet. The max keeps a job already in busy_slots from being double-
+		// counted. Keyed per (router, model) so one model's job does not block
+		// another model on the same router (router1 hosts the 27B and the 4B on
+		// different GPUs).
+		f := inflight[c.routerID+"/"+c.modelID]
+		eff := f.offered + c.busySlots
+		if f.running > c.busySlots {
+			eff = f.offered + f.running
+		}
 		c.effBusy = eff
 		if eff >= c.nSlots {
 			continue // this member has no free slot
@@ -961,30 +973,48 @@ func (d *Dispatcher) rankSpread(j *jobState) {
 	j.passCands = out
 }
 
-// pendingOffers returns, per (router, model), the number of jobs this
-// coordinator has offered to that member that are not yet reflected in the
-// reported busy_slots. A job is stOffered from the moment it is offered until
-// it starts serving (stRunning); the fork bumps req_count - and thus busy_slots
-// - only on that transition, so the stOffered jobs are exactly the offers whose
-// slot consumption the router has not yet reported. Keyed per (router, model) so
-// one model's in-flight job does not block another model on the same router. Only
-// offers made within offerPendingWindow count: a lost offer (router never
-// answers) stops holding the member's slot out after the window, instead of
+// memberInflight counts, per (router, model), this coordinator's own in-flight
+// jobs that may not yet be reflected in the reported busy_slots:
+//
+//	offered - stOffered (offered/accepted, not yet serving): the fork has not
+//	        bumped req_count yet, so it is certainly not in busy_slots.
+//	running - stRunning (body pulled, serving): the fork bumps req_count a little
+//	        later, in proxy_request, and reports it asynchronously, so for a
+//	        short window after the body pull the job is not yet in busy_slots
+//	        either.
+//
+// eff = offered + max(busy_slots, running) covers both gaps and the local
+// traffic already in busy_slots without double-counting a job that is already
+// reflected. Keyed per (router, model) so one model's job does not block another
+// model on the same router. Only jobs offered within offerPendingWindow count:
+// a lost job stops holding the member's slot out after the window, instead of
 // until job expiry.
-func (d *Dispatcher) pendingOffers() map[string]int {
+type memberInflight struct {
+	offered int
+	running int
+}
+
+func (d *Dispatcher) memberInflight() map[string]memberInflight {
 	now := time.Now()
-	out := map[string]int{}
+	out := map[string]memberInflight{}
 	for _, j := range d.jobs {
 		if j.ServingRouterID == "" || j.CandidateModel == "" {
 			continue
 		}
-		if j.Status != stOffered {
+		if j.OfferedAt.IsZero() || now.Sub(j.OfferedAt) > offerPendingWindow {
+			continue // stale/lost job: stop counting it
+		}
+		if j.Status != stOffered && j.Status != stRunning {
 			continue
 		}
-		if j.OfferedAt.IsZero() || now.Sub(j.OfferedAt) > offerPendingWindow {
-			continue // stale/lost offer: stop counting it
+		key := j.ServingRouterID + "/" + j.CandidateModel
+		m := out[key]
+		if j.Status == stOffered {
+			m.offered++
+		} else {
+			m.running++
 		}
-		out[j.ServingRouterID+"/"+j.CandidateModel]++
+		out[key] = m
 	}
 	return out
 }

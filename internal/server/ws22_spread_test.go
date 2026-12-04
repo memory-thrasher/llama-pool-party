@@ -206,6 +206,43 @@ func TestWS22_NoOveroffer(t *testing.T) {
 	waitRecord(t, env, ctx, job2, 15*time.Second)
 }
 
+// TestWS22_NoOveroffer_RunningGap: the slot is held even in the window AFTER
+// the body pull but BEFORE the fork's req_count bump lands in busy_slots. The
+// coordinator marks the job stRunning on the body pull; the fork bumps
+// req_count a little later, in proxy_request, and reports it asynchronously.
+// effective busy must count the coordinator's own running job, not just the
+// reported busy_slots (which is still 0 here).
+func TestWS22_NoOveroffer_RunningGap(t *testing.T) {
+	env := newE2E(t)
+	ctx := context.Background()
+	frA := NewFakeRouter(env.baseURL, env.token, "fr-a", "fake-a")
+	frA.LoadModel("m-a", []string{"pool-text-md"}, 32768, 1, 0, poolproto.ModelLoaded)
+	must(t, frA.Connect(ctx))
+	must(t, frA.PostCapacity(ctx, []poolproto.ModelEntry{{
+		ModelID: "m-a", Tags: []string{"pool-text-md"},
+		NCtx: 32768, NSlots: 1, BusySlots: 0, Status: poolproto.ModelLoaded, VramMB: intPtr(16000),
+	}}))
+
+	body1 := []byte(`WS22-RUNNING-1-` + strings.Repeat("n", 512))
+	body2 := []byte(`WS22-RUNNING-2-` + strings.Repeat("m", 512))
+	job1, err := frA.Intake(ctx, pooldb.NewUUID(), "pool-text-md", 128, 4096, nil, body1)
+	must(t, err)
+	of1 := nextOffer(t, frA, ctx, 15*time.Second)
+	if of1.JobID != job1 {
+		t.Fatalf("first offer job = %s, want %s", of1.JobID, job1)
+	}
+	// Accept + pull the body (stRunning) but report NO capacity event: busy_slots
+	// stays 0, so only the coordinator's own count can hold the slot.
+	must(t, frA.AcceptAndHold(ctx, job1))
+
+	job2, err := frA.Intake(ctx, pooldb.NewUUID(), "pool-text-md", 128, 4096, nil, body2)
+	must(t, err)
+	assertNoOffer(t, frA, ctx, 3*time.Second)
+	if st, err := env.db.FirstString(ctx, "select status from queue_jobs where id = "+pooldb.UUID(job2)); err == nil && st != "pending" {
+		t.Fatalf("job2 status = %q, want pending (running-gap over-offer)", st)
+	}
+}
+
 // TestWS22_CrossModel_SameRouter: router1 hosts two models on different GPUs
 // (the 27B and the 4B), each parallel-1. One model's in-flight job must not
 // block the other model on the same router - effective busy is per
@@ -357,6 +394,18 @@ values (gen_random_uuid(), %s, 'default', %s)`,
 	}
 	if st := rawPoolReq(t, env.baseURL, token2, r1.ID(), "POST", "/pool/jobs", []byte(`{}`)); st != http.StatusForbidden {
 		t.Errorf("user2 intake (foreign router) = %d, want 403", st)
+	}
+	// A VALID intake (so it would insert a row if the gate were broken), with a
+	// foreign router id: 403 and no row for the foreign user. The 403 status
+	// alone cannot prove the gate - the handler writes it before the check - so
+	// the no-row side effect is the real assertion (F6).
+	reqID := pooldb.NewUUID()
+	validIntake := `{"request_id":"` + reqID + `","tag":"pool-text-md","est_prompt_tokens":128,"est_ctx_needed":4096,"priority":"live"}`
+	if st := rawPoolReq(t, env.baseURL, token2, r1.ID(), "POST", "/pool/jobs", []byte(validIntake)); st != http.StatusForbidden {
+		t.Errorf("user2 valid intake (foreign router) = %d, want 403", st)
+	}
+	if n, err := env.db.Count(ctx, "select count(*) from queue_jobs where user_id = "+pooldb.UUID(uid2)); err == nil && n != 0 {
+		t.Errorf("user2 has %d intake rows after a refused foreign intake, want 0", n)
 	}
 	// body PUT and subscribe - the two remaining sites where the ownership gate
 	// was added. Subscribe is the worst hole: it would take over the real
