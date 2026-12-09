@@ -74,6 +74,7 @@ export const api = {
   revokeToken: (ref) => req('/portal/tokens/revoke', ref),
   getSettings: () => req('/portal/settings'),
   saveSettings: (priority_models) => req('/portal/settings', { priority_models }),
+  fleet: () => req('/portal/fleet'),
   adminUsers: () => req('/portal/admin/users'),
   adminInvite: (email, display_name) => req('/portal/admin/users/invite', { email, display_name }),
   adminSuspend: (id) => req('/portal/admin/users/' + id + '/suspend'),

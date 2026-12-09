@@ -18,6 +18,7 @@
     <nav>
       {#if $me && $me.user}
         <a href="/dashboard" class:active={path.startsWith('/dashboard')}>dashboard</a>
+        <a href="/fleet" class:active={path.startsWith('/fleet')}>fleet</a>
         <a href="/settings" class:active={path.startsWith('/settings')}>settings</a>
         {#if $me.user.role === 'admin'}
           <a href="/admin" class:active={path.startsWith('/admin')}>admin</a>

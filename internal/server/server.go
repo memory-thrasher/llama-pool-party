@@ -114,6 +114,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /pool/jobs/{id}/response", s.handleGetResponse)
 	mux.HandleFunc("PUT /pool/jobs/{id}/response", s.handlePutResponse)
 	mux.HandleFunc("GET /pool/classes", s.handleClasses)
+	mux.HandleFunc("POST /pool/metrics", s.handlePoolMetrics)
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
 
 	// Direct intake (WS-20/21): the OpenAI-compatible surface at the root, for
@@ -143,6 +144,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /portal/logout", s.handlePortalLogout)
 	mux.HandleFunc("GET /portal/me", s.handlePortalMe)
 	mux.HandleFunc("GET /portal/metrics", s.handlePortalMetrics)
+	mux.HandleFunc("GET /portal/fleet", s.handlePortalFleet)
 	mux.HandleFunc("POST /portal/tokens", s.handlePortalCreateToken)
 	mux.HandleFunc("POST /portal/tokens/revoke", s.handlePortalRevokeToken)
 	mux.HandleFunc("GET /portal/settings", s.handlePortalGetSettings)

@@ -239,3 +239,35 @@ on conflict (id) do nothing;
 insert into classes (id, kind, size_bucket, capability, min_params, max_params)
 values ('pool-image-text-xs', 'capability', 'xs', 'image-text', null, 10_000_000_000)
 on conflict (id) do nothing;
+
+-- v1 amendment (pre-release, WS-24): fleet metrics (design B4).
+-- The member router pushes a compact system-metrics snapshot every ~5 s over the
+-- pool link. Latest-only snapshot (upserted) + a short history for the sparkline.
+-- Privacy (B2): neutral labels, no process names / peers / user data.
+create table if not exists router_metrics (
+    router_id     uuid primary key references routers(id) on delete cascade,
+    updated_at    timestamptz not null default now(),
+    cpu_util      real,
+    cpu_load1     real, cpu_load5 real, cpu_load15 real,
+    cpu_temp      int,
+    cpu_power     real,
+    mem_used_mb   bigint,
+    mem_total_mb  bigint,
+    swap_used_mb  bigint,
+    disks         jsonb,
+    io            jsonb,
+    gpus          jsonb,
+    procs         jsonb
+);
+comment on table router_metrics is 'Latest fleet-metrics snapshot per router (design B4); latest-only, upserted by the member router.';
+
+create table if not exists router_metrics_history (
+    router_id    uuid not null references routers(id) on delete cascade,
+    ts           timestamptz not null default now(),
+    cpu_util     real,
+    mem_used_mb  bigint,
+    io_r         real,
+    io_w         real
+);
+create index if not exists router_metrics_history_router_ts_idx on router_metrics_history (router_id, ts);
+comment on table router_metrics_history is 'Short fleet-metrics history (~15 min) for the sparkline; cpu/mem/io only.';
