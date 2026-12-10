@@ -139,6 +139,24 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeOAIError(w, http.StatusUnauthorized, "authentication_error", "unauthorized")
 		return
 	}
+	s.serveChatCompletion(w, r, userID)
+}
+
+// handlePortalChatCompletion is the portal-session variant of the completion
+// surface: the portal chat UI authenticates with the pool_session cookie (the
+// logged-in user), not a bearer token, and reuses the identical job/relay logic.
+func (s *Server) handlePortalChatCompletion(w http.ResponseWriter, r *http.Request) {
+	userID, ok := s.portalSessionUser(w, r)
+	if !ok {
+		return
+	}
+	s.serveChatCompletion(w, r, userID)
+}
+
+// serveChatCompletion runs one chat completion for an already-authenticated
+// user. Extracted from handleChatCompletions so the bearer (harness) and the
+// session (portal) surfaces share a single implementation.
+func (s *Server) serveChatCompletion(w http.ResponseWriter, r *http.Request, userID string) {
 	body, err := readDirectBody(w, r)
 	if err != nil {
 		var tooBig *http.MaxBytesError
