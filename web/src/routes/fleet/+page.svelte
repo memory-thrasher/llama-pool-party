@@ -73,7 +73,7 @@
             <p class="dim">none loaded.</p>
           {:else}
             <table>
-              <thead><tr><th>model</th><th>slots</th><th>state</th></tr></thead>
+              <thead><tr><th>model</th><th>slots</th><th>tok/s</th><th>state</th></tr></thead>
               <tbody>
                 {#each r.models as m (m.model_id)}
                   <tr>
@@ -82,6 +82,7 @@
                       {m.busy_slots}/{m.n_slots}
                       <div class="bar"><div class="bar-fill" style="width:{m.n_slots ? (m.busy_slots / m.n_slots) * 100 : 0}%"></div></div>
                     </td>
+                    <td class="mono">{m.tok_s != null ? m.tok_s.toFixed(1) : '-'}</td>
                     <td class="dim">{m.status}</td>
                   </tr>
                 {/each}
@@ -159,11 +160,12 @@
             {#if (r.metrics.procs || []).length}
               <h3 class="sub">instances</h3>
               <table>
-                <thead><tr><th>instance</th><th>cpu</th><th>rss</th><th>read</th><th>write</th></tr></thead>
+                <thead><tr><th>instance</th><th>t/s</th><th>cpu</th><th>rss</th><th>read</th><th>write</th></tr></thead>
                 <tbody>
                   {#each r.metrics.procs as p, pi (pi)}
                     <tr>
                       <td class="mono">{p.label}</td>
+                      <td class="mono">{p.gen_tps != null ? p.gen_tps.toFixed(1) : '-'}</td>
                       <td>{p.cpu.toFixed(1)}%</td>
                       <td class="mono">{gb(p.rss_mb)}</td>
                       <td class="mono">{mbs(p.r_mb_s)}</td>

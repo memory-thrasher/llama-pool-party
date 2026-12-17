@@ -30,6 +30,9 @@ type poolMetricsProc struct {
 	RSSMB  int64   `json:"rss_mb"`
 	RMBs   float64 `json:"r_mb_s"`
 	WMBs   float64 `json:"w_mb_s"`
+	// GenTPS is the live generation speed (tokens/s) of a model child that is
+	// generating right now; nil when the child is idle or the field is absent
+	GenTPS *float64 `json:"gen_tps"`
 }
 
 type poolMetricsDisk struct {
@@ -127,6 +130,9 @@ func (s *Server) validatePoolMetrics(ctx context.Context, routerID string, m *po
 		known[n] = true
 	}
 	for _, p := range m.Procs {
+		if p.GenTPS != nil && *p.GenTPS < 0 {
+			return false // a negative generation speed is not a real measurement
+		}
 		if metricsLabelRouter.MatchString(p.Label) {
 			continue
 		}

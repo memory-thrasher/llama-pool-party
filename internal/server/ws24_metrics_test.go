@@ -33,7 +33,7 @@ func TestWS24_MetricsIngest(t *testing.T) {
 		"io":[{"device":"nvme0n1","r_mb_s":12.3,"w_mb_s":45.6}],
 		"gpus":[{"label":"gpu0","util":75,"mem_used_mb":24000,"mem_total_mb":24576,"temp_c":60,"power_w":280,"clock_mhz":1600}],
 		"procs":[{"label":"router","pid":1234,"cpu":5.2,"rss_mb":1200,"r_mb_s":0,"w_mb_s":0},
-			{"label":"model Qwen3.8-27B-Q4_K_M","pid":9999,"cpu":80,"rss_mb":30000,"r_mb_s":1.2,"w_mb_s":0}]}`, rid)
+			{"label":"model Qwen3.8-27B-Q4_K_M","pid":9999,"cpu":80,"rss_mb":30000,"r_mb_s":1.2,"w_mb_s":0,"gen_tps":23.4}]}`, rid)
 	if st := rawPoolReq(t, env.baseURL, env.token, rid, "POST", "/pool/metrics", []byte(valid)); st != 200 {
 		t.Fatalf("valid payload: got %d want 200", st)
 	}
@@ -55,6 +55,9 @@ func TestWS24_MetricsIngest(t *testing.T) {
 	}
 	if s, _ := env.db.FirstString(ctx, fmt.Sprintf("select procs->1->>'label' from router_metrics where router_id = %s", pooldb.UUID(rid))); s != "model Qwen3.8-27B-Q4_K_M" {
 		t.Fatalf("procs[1].label: got %q", s)
+	}
+	if s, _ := env.db.FirstString(ctx, fmt.Sprintf("select procs->1->>'gen_tps' from router_metrics where router_id = %s", pooldb.UUID(rid))); s != "23.4" {
+		t.Fatalf("procs[1].gen_tps: got %q want 23.4", s)
 	}
 
 	// 2. a canary extra field is rejected and must NOT appear in the log
@@ -78,6 +81,12 @@ func TestWS24_MetricsIngest(t *testing.T) {
 	badmodel := fmt.Sprintf(`{"router_id":"%s","enabled":true,"updated_at":"x","cpu":{"util":1,"load":[0,0,0],"temp_c":null,"power_w":null},"mem":{"used_mb":1,"total_mb":1,"swap_used_mb":0},"disks":[],"io":[],"gpus":[],"procs":[{"label":"model ghost-model","pid":1,"cpu":0,"rss_mb":0,"r_mb_s":0,"w_mb_s":0}]}`, rid)
 	if st := rawPoolReq(t, env.baseURL, env.token, rid, "POST", "/pool/metrics", []byte(badmodel)); st != 400 {
 		t.Fatalf("unknown model label: got %d want 400", st)
+	}
+
+	// 4b. a negative generation speed is rejected
+	badtps := fmt.Sprintf(`{"router_id":"%s","enabled":true,"updated_at":"x","cpu":{"util":1,"load":[0,0,0],"temp_c":null,"power_w":null},"mem":{"used_mb":1,"total_mb":1,"swap_used_mb":0},"disks":[],"io":[],"gpus":[],"procs":[{"label":"router","pid":1,"cpu":0,"rss_mb":0,"r_mb_s":0,"w_mb_s":0,"gen_tps":-1}]}`, rid)
+	if st := rawPoolReq(t, env.baseURL, env.token, rid, "POST", "/pool/metrics", []byte(badtps)); st != 400 {
+		t.Fatalf("negative gen_tps: got %d want 400", st)
 	}
 
 	// 5. the opt-out signal deletes both tables' rows

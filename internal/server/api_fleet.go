@@ -18,10 +18,11 @@ import (
 )
 
 type fleetModel struct {
-	ModelID   string `json:"model_id"`
-	BusySlots int    `json:"busy_slots"`
-	NSlots    int    `json:"n_slots"`
-	Status    string `json:"status"`
+	ModelID   string   `json:"model_id"`
+	BusySlots int      `json:"busy_slots"`
+	NSlots    int      `json:"n_slots"`
+	Status    string   `json:"status"`
+	TokS      *float64 `json:"tok_s,omitempty"` // median achieved tokens/s over recent jobs
 }
 
 type fleetMetrics struct {
@@ -39,20 +40,20 @@ type fleetMetrics struct {
 }
 
 type fleetSpark struct {
-	CPU  []float64 `json:"cpu"`
-	Mem  []int64   `json:"mem"`
-	IOIn []float64 `json:"io_r"`
+	CPU   []float64 `json:"cpu"`
+	Mem   []int64   `json:"mem"`
+	IOIn  []float64 `json:"io_r"`
 	IOOut []float64 `json:"io_w"`
 }
 
 type fleetRouter struct {
-	ID        string         `json:"id"`
-	Name      string         `json:"name"`
-	Status    string         `json:"status"`
-	LastSeen  string         `json:"last_seen,omitempty"`
-	Models    []fleetModel   `json:"models"`
-	Metrics   *fleetMetrics  `json:"metrics"`
-	Sparkline *fleetSpark    `json:"sparkline"`
+	ID        string        `json:"id"`
+	Name      string        `json:"name"`
+	Status    string        `json:"status"`
+	LastSeen  string        `json:"last_seen,omitempty"`
+	Models    []fleetModel  `json:"models"`
+	Metrics   *fleetMetrics `json:"metrics"`
+	Sparkline *fleetSpark   `json:"sparkline"`
 }
 
 type fleetClass struct {
@@ -102,6 +103,31 @@ from routers where deleted_at is null order by created_at`)
 		nameByID[parts[0]] = parts[1]
 	}
 
+	// effective tokens/s per (router, model): median achieved throughput over the
+	// member's last 16 successful jobs - the same window dispatch's measuredSpeeds
+	// ranks by - so the dashboard shows the speed the scheduler actually sees.
+	tokSByRM := map[string]float64{}
+	if trows, terr := s.db.Query(ctx, `
+select router_id::text || chr(1) || model_id::text || chr(1) ||
+       coalesce(percentile_cont(0.5) within group (order by (response_tokens::float8 / t_service_ms) * 1000)::text, '')
+from (
+  select router_id, model_id, response_tokens, t_service_ms,
+         row_number() over (partition by router_id, model_id order by created_at desc) as rn
+  from records
+  where ok and response_tokens >= 16 and t_service_ms > 0
+) t where rn <= 16
+group by router_id, model_id`); terr == nil {
+		for _, row := range trows {
+			p := strings.Split(row, "\x01")
+			if len(p) < 3 || p[2] == "" {
+				continue
+			}
+			if v, err := strconv.ParseFloat(strings.TrimSpace(p[2]), 64); err == nil {
+				tokSByRM[p[0]+"\x01"+p[1]] = v
+			}
+		}
+	}
+
 	// 2. models per router (advertised + sleeping), busy/n_slots for the slot bars
 	modelsByRouter := map[string][]fleetModel{}
 	if len(routerIDs) > 0 {
@@ -122,6 +148,9 @@ order by rm.model_id, rm.router_id`))
 				m := fleetModel{ModelID: parts[1], Status: parts[4]}
 				m.BusySlots, _ = strconv.Atoi(parts[2])
 				m.NSlots, _ = strconv.Atoi(parts[3])
+				if v, ok := tokSByRM[parts[0]+"\x01"+parts[1]]; ok {
+					m.TokS = &v
+				}
 				modelsByRouter[parts[0]] = append(modelsByRouter[parts[0]], m)
 			}
 		}
