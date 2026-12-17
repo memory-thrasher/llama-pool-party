@@ -91,6 +91,11 @@ type jobState struct {
 	ParkCount   int       // consecutive parks; grows the re-offer backoff (DISP-RESIDUAL-1)
 	NextOfferAt time.Time // zero = eligible now
 
+	// MemberlessSince marks when the class first showed zero loaded members on
+	// an exhausted candidate pass (D-C7). Zero = a member is/was present; the
+	// job terminal-fails with D-C7 only after memberlessGrace has elapsed.
+	MemberlessSince time.Time
+
 	CreatedAt     time.Time
 	UserCreatedAt time.Time
 
@@ -197,23 +202,24 @@ type dispatchOp struct {
 // Dispatcher is the WS-06 dispatch engine. Construct with New, start with
 // Start, stop with Stop. All mutation happens on its single goroutine.
 type Dispatcher struct {
-	db             *pooldb.DB
-	hub            RouterHub
-	maxBounces     int
-	leaseDefaultMS int
-	jobExpiry      time.Duration
-	runningCap     time.Duration // POOL_RUNNING_CAP_MS (D-G2 running cap)
-	parkBackoff    time.Duration // POOL_PARK_BACKOFF_MS base (DISP-RESIDUAL-1)
-	fairWindowMS   int           // POOL_FAIR_WINDOW_MS (D-F2 rolling window)
-	fairTopK       int           // POOL_FAIR_TOPK (D-F3 selection window)
-	batchWeight    float64       // POOL_BATCH_WEIGHT (D-H1 batch consumption weight)
-	batchExpiry    time.Duration // POOL_BATCH_EXPIRY_MS (D-H1 batch job expiry)
-	contIdleMS     time.Duration // POOL_CONT_IDLE_MS (D-E2 skip window)
-	contPreferMS   time.Duration // POOL_CONT_PREFER_MS (D-E2 soft preference)
-	purge          Purger
-	bodyReady      func(jobID string) bool // e2e fix: gates offerNext on the staged body
+	db              *pooldb.DB
+	hub             RouterHub
+	maxBounces      int
+	leaseDefaultMS  int
+	jobExpiry       time.Duration
+	runningCap      time.Duration // POOL_RUNNING_CAP_MS (D-G2 running cap)
+	parkBackoff     time.Duration // POOL_PARK_BACKOFF_MS base (DISP-RESIDUAL-1)
+	memberlessGrace time.Duration // POOL_MEMBERLESS_GRACE_MS (D-C7 memberless deadline)
+	fairWindowMS    int           // POOL_FAIR_WINDOW_MS (D-F2 rolling window)
+	fairTopK        int           // POOL_FAIR_TOPK (D-F3 selection window)
+	batchWeight     float64       // POOL_BATCH_WEIGHT (D-H1 batch consumption weight)
+	batchExpiry     time.Duration // POOL_BATCH_EXPIRY_MS (D-H1 batch job expiry)
+	contIdleMS      time.Duration // POOL_CONT_IDLE_MS (D-E2 skip window)
+	contPreferMS    time.Duration // POOL_CONT_PREFER_MS (D-E2 soft preference)
+	purge           Purger
+	bodyReady       func(jobID string) bool // e2e fix: gates offerNext on the staged body
 
-	log func(format string, args ...any)
+	log       func(format string, args ...any)
 	housekeep func(ctx context.Context) // per-tick housekeeping (portal sessions)
 
 	jobs map[string]*jobState
@@ -259,6 +265,10 @@ type Opts struct {
 	// ParkBackoffMS is the base parked-job re-offer backoff in ms
 	// (POOL_PARK_BACKOFF_MS); 0 takes the default (500ms).
 	ParkBackoffMS int
+	// MemberlessGraceMS is how long a class may show zero loaded members
+	// before a queued job terminal-fails with D-C7 (POOL_MEMBERLESS_GRACE_MS);
+	// 0 takes the default (60s).
+	MemberlessGraceMS int
 	// Housekeep runs once per sweep tick (WS-14: expired portal sessions).
 	Housekeep func(ctx context.Context)
 }
@@ -291,6 +301,9 @@ func (o Opts) withDefaults() Opts {
 	if o.ParkBackoffMS <= 0 {
 		o.ParkBackoffMS = config.DefaultParkBackoffMS
 	}
+	if o.MemberlessGraceMS <= 0 {
+		o.MemberlessGraceMS = config.DefaultMemberlessGraceMS
+	}
 	if o.BatchWeight <= 0 {
 		o.BatchWeight = config.DefaultBatchWeight
 	}
@@ -305,21 +318,22 @@ func New(db *pooldb.DB, hub RouterHub, opts Opts, purge Purger) *Dispatcher {
 	opts = opts.withDefaults()
 	return &Dispatcher{
 		db: db, hub: hub,
-		maxBounces:     opts.MaxBounces,
-		leaseDefaultMS: opts.LeaseDefaultMS,
-		jobExpiry:      time.Duration(opts.JobExpiryMS) * time.Millisecond,
-		runningCap:     time.Duration(opts.RunningCapMS) * time.Millisecond,
-		parkBackoff:    time.Duration(opts.ParkBackoffMS) * time.Millisecond,
-		fairWindowMS:   opts.FairWindowMS,
-		fairTopK:       opts.FairTopK,
-		batchWeight:    opts.BatchWeight,
-		batchExpiry:    time.Duration(opts.BatchExpiryMS) * time.Millisecond,
-		contIdleMS:     time.Duration(opts.ContIdleMS) * time.Millisecond, contPreferMS: time.Duration(opts.ContPreferMS) * time.Millisecond,
-		purge:     purge, bodyReady: opts.BodyReady, housekeep: opts.Housekeep,
-		jobs:      make(map[string]*jobState),
-		in:        make(chan dispatchOp, 64),
-		stopChan:  make(chan struct{}),
-		doneChan:  make(chan struct{}),
+		maxBounces:      opts.MaxBounces,
+		leaseDefaultMS:  opts.LeaseDefaultMS,
+		jobExpiry:       time.Duration(opts.JobExpiryMS) * time.Millisecond,
+		runningCap:      time.Duration(opts.RunningCapMS) * time.Millisecond,
+		parkBackoff:     time.Duration(opts.ParkBackoffMS) * time.Millisecond,
+		memberlessGrace: time.Duration(opts.MemberlessGraceMS) * time.Millisecond,
+		fairWindowMS:    opts.FairWindowMS,
+		fairTopK:        opts.FairTopK,
+		batchWeight:     opts.BatchWeight,
+		batchExpiry:     time.Duration(opts.BatchExpiryMS) * time.Millisecond,
+		contIdleMS:      time.Duration(opts.ContIdleMS) * time.Millisecond, contPreferMS: time.Duration(opts.ContPreferMS) * time.Millisecond,
+		purge: purge, bodyReady: opts.BodyReady, housekeep: opts.Housekeep,
+		jobs:     make(map[string]*jobState),
+		in:       make(chan dispatchOp, 64),
+		stopChan: make(chan struct{}),
+		doneChan: make(chan struct{}),
 	}
 }
 
@@ -796,9 +810,9 @@ func beforeInLine(a, b *jobState) bool {
 type candidate struct {
 	routerID, routerName, modelID string
 	nCtx, nSlots, busySlots       int
-	vramMB                         int // model file size in MB (0 = unknown)
-	speed                          float64 // measured tokens/s for (router, model); 0 = unmeasured
-	effBusy                        int // reported busy_slots + in-flight offers (rankSpread)
+	vramMB                        int     // model file size in MB (0 = unknown)
+	speed                         float64 // measured tokens/s for (router, model); 0 = unmeasured
+	effBusy                       int     // reported busy_slots + in-flight offers (rankSpread)
 }
 
 // selectCandidates returns the connected, de-duplicated candidates for j:
@@ -837,15 +851,15 @@ order by (rm.vram_mb is null) asc, rm.vram_mb asc, rm.n_ctx desc, r.router_name 
 		// router_name is member-chosen and may contain commas, so it is
 		// selected last and its tail re-joined; the fixed-id columns stay the
 		// split anchors (F7).
-			routerName := f[6]
-			if len(f) > 7 {
-				routerName = strings.Join(f[6:], ",")
-			}
-			c := candidate{
-				routerID: f[0], modelID: f[1],
-				nCtx: atoiCell(f[2]), nSlots: atoiCell(f[3]), busySlots: atoiCell(f[4]),
-				vramMB: atoiCell(f[5]), routerName: routerName,
-			}
+		routerName := f[6]
+		if len(f) > 7 {
+			routerName = strings.Join(f[6:], ",")
+		}
+		c := candidate{
+			routerID: f[0], modelID: f[1],
+			nCtx: atoiCell(f[2]), nSlots: atoiCell(f[3]), busySlots: atoiCell(f[4]),
+			vramMB: atoiCell(f[5]), routerName: routerName,
+		}
 		if !d.hub.Connected(c.routerID) {
 			continue
 		}
@@ -919,9 +933,11 @@ select router_id, model_id, response_tokens, t_service_ms from (
 //  4. smallest footprint (vram_mb, nulls last) ascending,
 //  5. most context (n_ctx) descending,
 //  6. router name ascending (determinism).
+//
 // Candidates whose effective busy already reaches n_slots are dropped (no
 // free slot). The continuity hint (D-E2/D-E3) is applied after, by
-// frontContHint, and is unchanged.
+// frontContHint, but only as a tie-break among equally-least-busy members
+// (owner 2026-12-12: distribution over cache reuse).
 func (d *Dispatcher) rankSpread(j *jobState) {
 	inflight := d.memberInflight()
 	speeds := d.measuredSpeeds(j.candidatePairs())
@@ -1067,14 +1083,28 @@ func (d *Dispatcher) contHintActive(j *jobState) bool {
 // applies behind it. A hint whose member is not a valid candidate
 // (disconnected, evicted, unloaded, or with no free slot) is left in place
 // and the normal list is offered (D-E3: no slot is ever reserved).
+//
+// Distribution over cache reuse (owner 2026-12-12): the hint only breaks ties
+// among equally-least-busy members. rankSpread has already sorted effBusy
+// ascending, so cands[0] is the least busy; if the hinted member is strictly
+// busier, the spread order is left untouched so a less-busy GPU (e.g. an idle
+// fast 3090) is offered the job instead of the busier cached member. Without
+// this the 8-slot slow GPU collected every big ongoing conversation while the
+// 2-slot fast GPU sat idle.
 func (d *Dispatcher) frontContHint(j *jobState) {
 	if !d.contHintActive(j) {
 		return
 	}
 	cands := j.passCands
+	if len(cands) == 0 {
+		return
+	}
 	for i, c := range cands {
 		if c.routerID != j.Cont.routerID {
 			continue
+		}
+		if c.effBusy != cands[0].effBusy {
+			return // hinted member is busier than the least busy: spread wins
 		}
 		if i > 0 {
 			j.passCands = append([]candidate{c}, append(cands[:i], cands[i+1:]...)...)
@@ -1178,7 +1208,10 @@ func (d *Dispatcher) offerNext(j *jobState) {
 	// the pass.
 	if j.passCands == nil {
 		j.passCands = d.selectCandidates(j)
-		d.rankSpread(j) // spread-first: least busy, then free slots, then speed
+		if len(j.passCands) > 0 {
+			j.MemberlessSince = time.Time{} // members observed; reset the D-C7 clock
+		}
+		d.rankSpread(j)    // spread-first: least busy, then free slots, then speed
 		d.frontContHint(j) // D-E2/D-E3: hinted router to the front of the list
 	}
 	// Catalog 3.3: the offer that fronts the hinted router is marked "skip"
@@ -1247,6 +1280,8 @@ func (d *Dispatcher) offerNext(j *jobState) {
 	// Exhausted every candidate (rejections or unreachable).
 	j.CurrentCandidate = ""
 	if d.hasMembers(j) {
+		// A loaded member means "may return": reset the memberless clock.
+		j.MemberlessSince = time.Time{}
 		// DISP-RESIDUAL-1: exhaustion by pre_token overflow (every candidate
 		// said the prompt is too big) is terminal - the ctx never grows, so
 		// retrying is useless. The message carries the D-C5 overflow substring
@@ -1258,6 +1293,19 @@ func (d *Dispatcher) offerNext(j *jobState) {
 		d.parkJob(j, fmt.Sprintf("candidate loop exhausted (%d bounces)", j.Bounces))
 		return
 	}
+	// D-C7: a single false read must not terminal-fail a job whose class has a
+	// live member (a transient 0-row membership read once killed jobs whose
+	// class had a loaded, serving member). Park and re-check; terminal-fail
+	// only once the class has been memberless for the whole grace window.
+	if j.MemberlessSince.IsZero() {
+		j.MemberlessSince = time.Now()
+	}
+	if since := time.Since(j.MemberlessSince); since < d.memberlessGrace {
+		d.parkJob(j, fmt.Sprintf("no loaded member yet (memberless %dms of %dms grace)",
+			since.Milliseconds(), d.memberlessGrace.Milliseconds()))
+		return
+	}
+	d.logf("dispatch: job %s memberless past grace (%s); failing D-C7", short(j.JobID), d.memberlessGrace)
 	d.failJob(j, poolproto.ErrorModelGone,
 		"no loaded member for class "+j.Tag+" (D-C7)", 0, 0, int(time.Since(j.CreatedAt).Milliseconds()), 0)
 }

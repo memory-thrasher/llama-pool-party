@@ -277,3 +277,51 @@ func TestRunningCapFor(t *testing.T) {
 		}
 	}
 }
+
+// TestFrontContHint_DistributionOverCacheReuse pins the owner's 2026-12-12
+// decision: the continuity hint must NOT override spread when the hinted
+// (cached) member is strictly busier than the least busy one - it only breaks
+// ties among equally-least-busy members. Without this the 8-slot slow GPU
+// collected every big ongoing conversation while the 2-slot fast GPU idled.
+func TestFrontContHint_DistributionOverCacheReuse(t *testing.T) {
+	now := time.Now()
+	d := &Dispatcher{contPreferMS: 60 * time.Second}
+	mk := func(routerID string, eff, nSlots int) candidate {
+		return candidate{routerID: routerID, routerName: routerID, modelID: "m",
+			nSlots: nSlots, busySlots: eff, effBusy: eff}
+	}
+	hint := func(rid string) *contHint {
+		return &contHint{routerID: rid, modelID: "m", servedAt: now, lastOK: true}
+	}
+
+	// Hinted cached member strictly busier than an idle member: spread wins.
+	jj := &jobState{passCands: []candidate{mk("fast-idle", 0, 2), mk("slow-cached", 4, 8)}, Cont: hint("slow-cached")}
+	d.frontContHint(jj)
+	if jj.passCands[0].routerID != "fast-idle" {
+		t.Fatalf("hint overrode spread: front=%s want fast-idle", jj.passCands[0].routerID)
+	}
+	if len(jj.passCands) != 2 || jj.passCands[1].routerID != "slow-cached" {
+		t.Fatalf("order disturbed: %+v", jj.passCands)
+	}
+
+	// Tied least-busy: the hint may front the cached member.
+	jj = &jobState{passCands: []candidate{mk("a", 1, 4), mk("b", 1, 8)}, Cont: hint("b")}
+	d.frontContHint(jj)
+	if jj.passCands[0].routerID != "b" {
+		t.Fatalf("tie: hint should front b, front=%s", jj.passCands[0].routerID)
+	}
+
+	// Hinted member already least busy: unchanged.
+	jj = &jobState{passCands: []candidate{mk("a", 0, 4), mk("b", 3, 8)}, Cont: hint("a")}
+	d.frontContHint(jj)
+	if jj.passCands[0].routerID != "a" {
+		t.Fatalf("least-busy hint should stay front, front=%s", jj.passCands[0].routerID)
+	}
+
+	// No hint: order untouched even when a less-busy member sits behind.
+	jj = &jobState{passCands: []candidate{mk("p", 5, 8), mk("q", 2, 4)}}
+	d.frontContHint(jj)
+	if jj.passCands[0].routerID != "p" || jj.passCands[1].routerID != "q" {
+		t.Fatalf("no hint: order should be untouched, got %s,%s", jj.passCands[0].routerID, jj.passCands[1].routerID)
+	}
+}

@@ -55,6 +55,11 @@ const (
 	// job (POOL_PARK_BACKOFF_MS); it doubles per consecutive park, capped at
 	// ~10x the base (~5s at the default) (DISP-RESIDUAL-1).
 	DefaultParkBackoffMS = 500
+	// DefaultMemberlessGraceMS is how long a class may report zero loaded
+	// members before a queued job terminal-fails with D-C7: a transient
+	// membership miss parks and retries instead, so only a class that stays
+	// memberless for this whole window fails the job (D-C7 fix).
+	DefaultMemberlessGraceMS = 60000
 	// DefaultDedupeWindowMS is the intake dedupe window, ms (POOL_DEDUPE_WINDOW_MS,
 	// D-G5): a re-intake with the same (user_id, request_id) younger than this
 	// returns the existing job (200); beyond it the id is released and the
@@ -107,6 +112,9 @@ type Config struct {
 	// ParkBackoffMS is the base parked-job re-offer backoff, ms
 	// (POOL_PARK_BACKOFF_MS).
 	ParkBackoffMS int
+	// MemberlessGraceMS is how long a class may show zero loaded members
+	// before a queued job fails with D-C7 (POOL_MEMBERLESS_GRACE_MS).
+	MemberlessGraceMS int
 	// DedupeWindowMS is the intake dedupe window, ms (POOL_DEDUPE_WINDOW_MS, D-G5).
 	DedupeWindowMS int
 	// BatchWeight is the D-F2 weight of a batch job's consumed tokens
@@ -130,23 +138,24 @@ func env(name, def string) string {
 // Load reads configuration from the environment.
 func Load() (Config, error) {
 	cfg := Config{
-		Addr:           env("COORD_ADDR", DefaultAddr),
-		DSN:            env("COORD_DSN", ""),
-		StaticDir:      env("COORD_STATIC_DIR", DefaultStaticDir),
-		LogLevel:       env("COORD_LOG_LEVEL", DefaultLogLevel),
-		DataDir:        env("POOL_DATA_DIR", DefaultDataDir),
-		OfferLeaseMS:   atoi(env("POOL_OFFER_LEASE_MS", ""), DefaultOfferLeaseMS),
-		MaxBounces:     atoi(env("POOL_MAX_BOUNCES", ""), DefaultMaxBounces),
-		HeartbeatMS:    atoi(env("POOL_HEARTBEAT_MS", ""), DefaultHeartbeatMS),
-		ContIdleMS:     atoi(env("POOL_CONT_IDLE_MS", ""), DefaultContIdleMS),
-		ContPreferMS:   atoi(env("POOL_CONT_PREFER_MS", ""), DefaultContPreferMS),
-		JobExpiryMS:    atoi(env("POOL_JOB_EXPIRY_MS", ""), DefaultJobExpiryMS),
-		RunningCapMS:   atoi(env("POOL_RUNNING_CAP_MS", ""), DefaultRunningCapMS),
-		FairWindowMS:   atoi(env("POOL_FAIR_WINDOW_MS", ""), DefaultFairWindowMS),
-		FairTopK:       atoi(env("POOL_FAIR_TOPK", ""), DefaultFairTopK),
-		ParkBackoffMS:  atoi(env("POOL_PARK_BACKOFF_MS", ""), DefaultParkBackoffMS),
-		DedupeWindowMS: atoi(env("POOL_DEDUPE_WINDOW_MS", ""), DefaultDedupeWindowMS),
-		BatchWeight:    atof(env("POOL_BATCH_WEIGHT", ""), DefaultBatchWeight),
+		Addr:               env("COORD_ADDR", DefaultAddr),
+		DSN:                env("COORD_DSN", ""),
+		StaticDir:          env("COORD_STATIC_DIR", DefaultStaticDir),
+		LogLevel:           env("COORD_LOG_LEVEL", DefaultLogLevel),
+		DataDir:            env("POOL_DATA_DIR", DefaultDataDir),
+		OfferLeaseMS:       atoi(env("POOL_OFFER_LEASE_MS", ""), DefaultOfferLeaseMS),
+		MaxBounces:         atoi(env("POOL_MAX_BOUNCES", ""), DefaultMaxBounces),
+		HeartbeatMS:        atoi(env("POOL_HEARTBEAT_MS", ""), DefaultHeartbeatMS),
+		ContIdleMS:         atoi(env("POOL_CONT_IDLE_MS", ""), DefaultContIdleMS),
+		ContPreferMS:       atoi(env("POOL_CONT_PREFER_MS", ""), DefaultContPreferMS),
+		JobExpiryMS:        atoi(env("POOL_JOB_EXPIRY_MS", ""), DefaultJobExpiryMS),
+		RunningCapMS:       atoi(env("POOL_RUNNING_CAP_MS", ""), DefaultRunningCapMS),
+		FairWindowMS:       atoi(env("POOL_FAIR_WINDOW_MS", ""), DefaultFairWindowMS),
+		FairTopK:           atoi(env("POOL_FAIR_TOPK", ""), DefaultFairTopK),
+		ParkBackoffMS:      atoi(env("POOL_PARK_BACKOFF_MS", ""), DefaultParkBackoffMS),
+		MemberlessGraceMS:  atoi(env("POOL_MEMBERLESS_GRACE_MS", ""), DefaultMemberlessGraceMS),
+		DedupeWindowMS:     atoi(env("POOL_DEDUPE_WINDOW_MS", ""), DefaultDedupeWindowMS),
+		BatchWeight:        atof(env("POOL_BATCH_WEIGHT", ""), DefaultBatchWeight),
 		BatchExpiryMS:      atoi(env("POOL_BATCH_EXPIRY_MS", ""), DefaultBatchExpiryMS),
 		PortalSessionTTLMS: atoi(env("POOL_PORTAL_SESSION_TTL_MS", ""), DefaultPortalSessionTTLMS),
 	}

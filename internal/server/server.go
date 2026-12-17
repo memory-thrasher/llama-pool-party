@@ -94,7 +94,8 @@ func New(cfg config.Config, db *pooldb.DB, dataDir string, logs io.Writer) *Serv
 		ContIdleMS: cfg.ContIdleMS, ContPreferMS: cfg.ContPreferMS,
 		JobExpiryMS: cfg.JobExpiryMS, RunningCapMS: cfg.RunningCapMS, BodyReady: bodyReady,
 		FairWindowMS: cfg.FairWindowMS, FairTopK: cfg.FairTopK, ParkBackoffMS: cfg.ParkBackoffMS,
-		BatchWeight: cfg.BatchWeight, BatchExpiryMS: cfg.BatchExpiryMS,
+		MemberlessGraceMS: cfg.MemberlessGraceMS,
+		BatchWeight:       cfg.BatchWeight, BatchExpiryMS: cfg.BatchExpiryMS,
 		Housekeep: s.sweepPortalSessions}
 	s.disp = dispatch.New(db, s, opts, s.purgeBody)
 	return s

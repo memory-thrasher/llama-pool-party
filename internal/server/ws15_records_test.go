@@ -209,10 +209,11 @@ func TestWS15_Records_ClientDisconnected(t *testing.T) {
 }
 
 // TestWS15_Records_MemberGoneQueued: the only member unloads while the job
-// sits queued; the dispatch sweep re-validates and fails it with model_gone
-// (D-C7); one row.
+// sits queued; the dispatch sweep re-validates, and once the class has been
+// memberless past the D-C7 grace window (short here), fails it with
+// model_gone; one row. A transient miss inside the grace window parks instead.
 func TestWS15_Records_MemberGoneQueued(t *testing.T) {
-	env := newE2E(t)
+	env := newE2EWith(t, e2eOpts{memberlessGraceMS: 2000})
 	ctx := context.Background()
 	fr := ws15Router(t, env, "ws15-mg")
 
