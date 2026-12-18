@@ -23,7 +23,7 @@
 
   function start() {
     load();
-    timer = setInterval(load, 5000);
+    timer = setInterval(load, 2000);
   }
   function stop() {
     if (timer) clearInterval(timer);
@@ -41,6 +41,17 @@
   function mbs(v) {
     return v == null ? '-' : v.toFixed(1);
   }
+  // effective tokens/s: the live 10 s-window speed when we have it, else the
+  // historical per-job median
+  function effToks(m) {
+    const v = m.live_tok_s != null ? m.live_tok_s : m.tok_s;
+    return v != null ? v.toFixed(1) : '-';
+  }
+  // current parallelism: the live busy-slot count when we have it, else the
+  // event-driven advertisement value
+  function busyOf(m) {
+    return m.live_busy != null ? m.live_busy : m.busy_slots;
+  }
 
   // lifecycle
   $effect(() => {
@@ -57,7 +68,7 @@
       <div class="card">
         <h2>fleet <span class="dim">{fleet.routers.length} routers</span></h2>
         <p class="dim note">
-          live system stats for every member. refreshed every 5s; last at
+          live system stats for every member. refreshed every 2s; last at
           {refreshed ? new Date(refreshed).toLocaleTimeString() : '-'}.
         </p>
       </div>
@@ -73,16 +84,17 @@
             <p class="dim">none loaded.</p>
           {:else}
             <table>
-              <thead><tr><th>model</th><th>slots</th><th>tok/s</th><th>state</th></tr></thead>
+              <thead><tr><th>model</th><th>slots</th><th>t/s</th><th>state</th></tr></thead>
               <tbody>
                 {#each r.models as m (m.model_id)}
+                  {@const busy = busyOf(m)}
                   <tr>
                     <td class="mono">{m.model_id}</td>
                     <td>
-                      {m.busy_slots}/{m.n_slots}
-                      <div class="bar"><div class="bar-fill" style="width:{m.n_slots ? (m.busy_slots / m.n_slots) * 100 : 0}%"></div></div>
+                      {busy}/{m.n_slots}
+                      <div class="bar"><div class="bar-fill" style="width:{m.n_slots ? (busy / m.n_slots) * 100 : 0}%"></div></div>
                     </td>
-                    <td class="mono">{m.tok_s != null ? m.tok_s.toFixed(1) : '-'}</td>
+                    <td class="mono">{effToks(m)}</td>
                     <td class="dim">{m.status}</td>
                   </tr>
                 {/each}

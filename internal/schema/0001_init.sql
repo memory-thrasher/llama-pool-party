@@ -271,3 +271,17 @@ create table if not exists router_metrics_history (
 );
 create index if not exists router_metrics_history_router_ts_idx on router_metrics_history (router_id, ts);
 comment on table router_metrics_history is 'Short fleet-metrics history (~15 min) for the sparkline; cpu/mem/io only.';
+
+-- 1 s live-speed samples (effective generation tok/s + busy-slot count) per
+-- router/model. ~24 h raw retention: this feeds the live fleet view (10 s window)
+-- and short-term analysis. The durable, summarized (parallelism, tok/s) histogram
+-- lives on the router itself (speed-hist-<router>.log), so a 24 h cutoff here is fine.
+create table if not exists router_speed_samples (
+    router_id    uuid not null references routers(id) on delete cascade,
+    model_id     text not null,
+    ts           timestamptz not null default now(),
+    gen_tps      real not null,
+    n_busy_slots int  not null
+);
+create index if not exists router_speed_samples_router_ts_idx on router_speed_samples (router_id, ts);
+comment on table router_speed_samples is '1 s live-speed samples (gen_tps + busy slots) per router/model; ~24 h raw retention for the live fleet view.';

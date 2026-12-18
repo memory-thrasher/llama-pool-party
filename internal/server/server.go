@@ -116,6 +116,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PUT /pool/jobs/{id}/response", s.handlePutResponse)
 	mux.HandleFunc("GET /pool/classes", s.handleClasses)
 	mux.HandleFunc("POST /pool/metrics", s.handlePoolMetrics)
+	mux.HandleFunc("POST /pool/metrics/speed", s.handlePoolMetricsSpeed)
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
 
 	// Direct intake (WS-20/21): the OpenAI-compatible surface at the root, for

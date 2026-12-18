@@ -24,12 +24,12 @@ const metricsMaxBytes = 16 * 1024 // the payload is < 4 KB
 
 // poolMetrics mirrors the fork's compact payload (pool-metrics.h build_metrics_payload).
 type poolMetricsProc struct {
-	Label  string  `json:"label"`
-	PID    int64   `json:"pid"`
-	CPU    float64 `json:"cpu"`
-	RSSMB  int64   `json:"rss_mb"`
-	RMBs   float64 `json:"r_mb_s"`
-	WMBs   float64 `json:"w_mb_s"`
+	Label string  `json:"label"`
+	PID   int64   `json:"pid"`
+	CPU   float64 `json:"cpu"`
+	RSSMB int64   `json:"rss_mb"`
+	RMBs  float64 `json:"r_mb_s"`
+	WMBs  float64 `json:"w_mb_s"`
 	// GenTPS is the live generation speed (tokens/s) of a model child that is
 	// generating right now; nil when the child is idle or the field is absent
 	GenTPS *float64 `json:"gen_tps"`
@@ -271,4 +271,93 @@ func (s *Server) deleteRouterMetrics(ctx context.Context, routerID string) error
 		return err
 	}
 	return s.db.Exec(ctx, fmt.Sprintf("delete from router_metrics_history where router_id = %s", pooldb.UUID(routerID)))
+}
+
+// poolSpeedSample mirrors the fork's 1 s live-speed sample (pool-metrics.cpp
+// post_speed_sample): one generating model's effective tok/s + busy-slot count.
+type poolSpeedSample struct {
+	RouterID   string  `json:"router_id"`
+	ModelID    string  `json:"model_id"`
+	GenTPS     float64 `json:"gen_tps"`
+	NBusySlots int     `json:"n_busy_slots"`
+}
+
+const speedSampleMaxBytes = 512 // {router_id, model_id, gen_tps, n_busy_slots} fits well under this
+
+// handlePoolMetricsSpeed ingests one 1 s live-speed sample. Same auth + privacy
+// discipline as handlePoolMetrics: bounded body, typed decode with
+// DisallowUnknownFields, allowlisted model_id, no decode/DB error detail logged.
+func (s *Server) handlePoolMetricsSpeed(w http.ResponseWriter, r *http.Request) {
+	userID, err := s.authUser(r)
+	if err != nil {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	routerID, err := s.routerFromHeader(r)
+	if err != nil {
+		http.Error(w, "bad router id", http.StatusBadRequest)
+		return
+	}
+	if !s.routerMustOwn(w, r, userID, routerID) {
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, speedSampleMaxBytes)
+	n, err := io.ReadAll(r.Body)
+	if err != nil {
+		s.logf("speed: bad body router=%s bytes=%d (dropped, no detail)", short(routerID), len(n))
+		http.Error(w, "speed sample body too large", http.StatusBadRequest)
+		return
+	}
+
+	var m poolSpeedSample
+	dec := json.NewDecoder(bytes.NewReader(n))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&m); err != nil {
+		s.logf("speed: bad payload router=%s bytes=%d (dropped, no detail)", short(routerID), len(n))
+		http.Error(w, "bad speed payload", http.StatusBadRequest)
+		return
+	}
+	if pooldb.UUID(m.RouterID) == "NULL" || len(m.ModelID) == 0 || len(m.ModelID) > 64 ||
+		m.GenTPS < 0 || m.GenTPS > 100000 || m.NBusySlots < 0 || m.NBusySlots > 256 {
+		s.logf("speed: invalid payload router=%s (dropped, no detail)", short(routerID))
+		http.Error(w, "invalid speed payload", http.StatusBadRequest)
+		return
+	}
+	// model_id must name one of this router's advertised models (allowlist, as for metrics labels)
+	models, _ := s.db.Query(r.Context(), fmt.Sprintf("select model_id from router_models where router_id = %s", pooldb.UUID(routerID)))
+	known := false
+	for _, name := range models {
+		if name == m.ModelID {
+			known = true
+			break
+		}
+	}
+	if !known {
+		s.logf("speed: unknown model router=%s (dropped, no detail)", short(routerID))
+		http.Error(w, "invalid speed payload", http.StatusBadRequest)
+		return
+	}
+
+	if err := s.storeSpeedSample(r.Context(), routerID, m); err != nil {
+		s.logf("speed: store failed router=%s (no detail)", short(routerID))
+		http.Error(w, "speed store failed", http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	fmt.Fprint(w, `{"ok":true}`)
+}
+
+// storeSpeedSample inserts one 1 s sample and prunes this router's samples older
+// than ~24 h in the same write (the durable summarized histogram lives on the router).
+func (s *Server) storeSpeedSample(ctx context.Context, routerID string, m poolSpeedSample) error {
+	if err := s.db.Exec(ctx, fmt.Sprintf(
+		"insert into router_speed_samples (router_id, model_id, ts, gen_tps, n_busy_slots) values (%s, %s, now(), %s, %d)",
+		pooldb.UUID(routerID), pooldb.S(m.ModelID), sqlReal(m.GenTPS), m.NBusySlots)); err != nil {
+		return err
+	}
+	return s.db.Exec(ctx, fmt.Sprintf(
+		"delete from router_speed_samples where router_id = %s and ts < now() - interval '24 hours'",
+		pooldb.UUID(routerID)))
 }

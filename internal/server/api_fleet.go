@@ -23,6 +23,12 @@ type fleetModel struct {
 	NSlots    int      `json:"n_slots"`
 	Status    string   `json:"status"`
 	TokS      *float64 `json:"tok_s,omitempty"` // median achieved tokens/s over recent jobs
+	// LiveTokS is the current effective total speed: the mean of the last ~10 s of
+	// 1 s samples, where each sample is the child's decode tok/s summed across its
+	// generating slots (no equal-lane assumption). LiveBusy is the busy-slot count
+	// from the most recent sample - the fresh parallelism reading.
+	LiveTokS *float64 `json:"live_tok_s,omitempty"`
+	LiveBusy *int     `json:"live_busy,omitempty"`
 }
 
 type fleetMetrics struct {
@@ -128,6 +134,33 @@ group by router_id, model_id`); terr == nil {
 		}
 	}
 
+	// current effective speed + parallelism per (router, model): the mean of the
+	// last ~10 s of 1 s live-speed samples, plus the most recent busy-slot count.
+	// This is the "right now" view; TokS above is the historical per-job median.
+	liveTokSByRM := map[string]float64{}
+	liveBusyByRM := map[string]int{}
+	if srows, serr := s.db.Query(ctx, `
+select router_id::text || chr(1) || model_id::text || chr(1) ||
+       round(avg(gen_tps)::numeric, 1)::text || chr(1) ||
+       coalesce((array_agg(n_busy_slots order by ts desc))[1]::text, '')
+from router_speed_samples
+where ts > now() - interval '10 seconds'
+group by router_id, model_id`); serr == nil {
+		for _, row := range srows {
+			p := strings.Split(row, "\x01")
+			if len(p) < 4 {
+				continue
+			}
+			key := p[0] + "\x01" + p[1]
+			if v, err := strconv.ParseFloat(strings.TrimSpace(p[2]), 64); err == nil {
+				liveTokSByRM[key] = v
+			}
+			if b, err := strconv.Atoi(strings.TrimSpace(p[3])); err == nil {
+				liveBusyByRM[key] = b
+			}
+		}
+	}
+
 	// 2. models per router (advertised + sleeping), busy/n_slots for the slot bars
 	modelsByRouter := map[string][]fleetModel{}
 	if len(routerIDs) > 0 {
@@ -150,6 +183,12 @@ order by rm.model_id, rm.router_id`))
 				m.NSlots, _ = strconv.Atoi(parts[3])
 				if v, ok := tokSByRM[parts[0]+"\x01"+parts[1]]; ok {
 					m.TokS = &v
+				}
+				if v, ok := liveTokSByRM[parts[0]+"\x01"+parts[1]]; ok {
+					m.LiveTokS = &v
+				}
+				if b, ok := liveBusyByRM[parts[0]+"\x01"+parts[1]]; ok {
+					m.LiveBusy = &b
 				}
 				modelsByRouter[parts[0]] = append(modelsByRouter[parts[0]], m)
 			}
