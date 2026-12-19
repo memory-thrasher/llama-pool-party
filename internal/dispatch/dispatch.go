@@ -179,6 +179,7 @@ const (
 	opRestartFail
 	opFail
 	opDropMemory
+	opReofferEvicted
 )
 
 type dispatchOp struct {
@@ -535,6 +536,14 @@ func (d *Dispatcher) extendRunning(op dispatchOp, errOut chan error) {
 // skip is denied with reason=evicted instead of gone.
 func (d *Dispatcher) HintEvicted(routerID string) error {
 	return d.enqueue(dispatchOp{kind: opContEvicted, routerID: routerID})
+}
+
+// ReofferEvicted re-offers every pending or running job that was being served
+// by (routerID, modelID) to another member, so work in flight on a removed
+// model lands elsewhere instead of terminal-failing. Idempotent: jobs already
+// re-offered to a different member or already terminal are skipped.
+func (d *Dispatcher) ReofferEvicted(routerID, modelID string) error {
+	return d.enqueue(dispatchOp{kind: opReofferEvicted, routerID: routerID, modelID: modelID})
 }
 
 // sweep is called every second: lease expiry, job expiry, parked retries, and the
@@ -1397,6 +1406,8 @@ func (d *Dispatcher) applyOp(op dispatchOp) {
 	case opDropMemory:
 		d.jobs = make(map[string]*jobState)
 		d.ack(op.errOut, nil)
+	case opReofferEvicted:
+		d.reofferEvicted(op, op.errOut)
 	}
 }
 
@@ -1574,9 +1585,26 @@ func (d *Dispatcher) errorReport(op dispatchOp, errOut chan error) {
 		d.logf("dispatch: job %s pre-token %s; re-offering (%d/%d bounces)", j.JobID, op.code, j.Bounces, d.maxBounces)
 		d.offerNext(j)
 	case poolproto.StageMidStream:
-		d.failJob(j, op.code, op.message,
-			firstIntPtr(op.pt), firstIntPtr(op.rt),
-			firstIntPtr(op.tq), firstIntPtr(op.ts))
+		// the serving member's response stream broke. if the job is still running,
+		// re-offer it to another member (the origin holds its relay open); if it
+		// was already re-offered (serving router moved) or is terminal, this error
+		// is stale and is skipped. a client disconnect terminalises first via
+		// FailClientDisconnected, so it never reaches here as a live job. the
+		// records row stays single (D-I3): a bounce writes none
+		if j.Status != stRunning {
+			d.logf("dispatch: stale mid_stream error for job %s (status %s)", op.jobID, j.Status)
+			return
+		}
+		j.Bounces++
+		j.passBounces++
+		if j.Bounces > d.maxBounces {
+			d.parkJob(j, fmt.Sprintf("mid_stream error: bounce limit %d (D-G1)", d.maxBounces))
+			return
+		}
+		j.CandidateIdx++    // skip the router whose stream broke
+		j.BodyPulled = false // the next candidate re-pulls the staged body
+		d.logf("dispatch: job %s mid-stream %s; re-offering (%d/%d bounces)", j.JobID, op.code, j.Bounces, d.maxBounces)
+		d.offerNext(j)
 	}
 }
 
@@ -1883,6 +1911,50 @@ func (d *Dispatcher) internalReject(op dispatchOp, errOut chan error) {
 	if j.Status == stOffered {
 		d.offerNext(j)
 	}
+}
+
+// reofferEvicted re-offers every pending or running job that was being served
+// by the evicted (router, model). Run from the eviction_notice handler, after
+// the model has been marked gone and removed from class_members, so the fresh
+// candidate pass a re-offer starts no longer sees it. Idempotent: a job already
+// re-offered to a different member (its serving router moved) or already
+// terminal is skipped, so the eviction notice and a concurrent mid_stream error
+// for the same job cannot double-re-offer.
+func (d *Dispatcher) reofferEvicted(op dispatchOp, errOut chan error) {
+	defer d.ack(errOut, nil)
+	n := 0
+	for _, j := range d.jobs {
+		if j.Status != stOffered && j.Status != stRunning {
+			continue
+		}
+		onEvicted := (j.CurrentCandidate == op.routerID && j.CandidateModel == op.modelID) ||
+			(j.ServingRouterID == op.routerID && j.CandidateModel == op.modelID)
+		if !onEvicted {
+			continue
+		}
+		d.reofferAfterEviction(j, op.routerID)
+		n++
+	}
+	d.logf("dispatch: eviction of model %s on %s re-offered %d job(s)", op.modelID, short(op.routerID), n)
+}
+
+// reofferAfterEviction moves one job off the evicted member: a fresh candidate
+// pass (the evicted model is gone from class_members), the body pull reset so
+// the next candidate re-pulls the staged body, then re-offer. The bounce limit
+// still applies, so a class that keeps losing members parks rather than loops.
+func (d *Dispatcher) reofferAfterEviction(j *jobState, evictedRouter string) {
+	j.Bounces++
+	j.passBounces++
+	if j.Bounces > d.maxBounces {
+		d.parkJob(j, fmt.Sprintf("eviction: bounce limit %d (D-G1)", d.maxBounces))
+		return
+	}
+	j.passCands = nil    // fresh pass: excludes the evicted model
+	j.CandidateIdx = 0
+	j.BodyPulled = false // the next candidate re-pulls the staged body
+	d.logf("dispatch: job %s re-offered after eviction of %s; %d/%d bounces",
+		j.JobID, short(evictedRouter), j.Bounces, d.maxBounces)
+	d.offerNext(j)
 }
 
 // failByID terminal-fails a job by id; the records row, the origin envelope,

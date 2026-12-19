@@ -172,10 +172,12 @@ delete from class_members where router_id = %s and model_id = %s`,
 			pooldb.UUID(rid), pooldb.S(evn.ModelID))); err != nil {
 			s.logf("events: eviction class_members delete: %v", err)
 		}
-		// Cancel any pending offers/serves naming the evicted model: re-offer.
-		for _, jid := range evn.EvictedJobs {
-			_ = s.disp.InternalReject(jid, rid, evn.ModelID, poolproto.RejectEvicted)
-		}
+		// Cancel any pending offers/serves naming the evicted model: re-offer them
+		// to other members instead of terminal-failing. The coordinator finds the
+		// affected jobs by (router, model); evicted_jobs may be empty (the fork does
+		// not enumerate its in-flight jobs). Idempotent against a concurrent
+		// mid_stream error for the same job.
+		_ = s.disp.ReofferEvicted(rid, evn.ModelID)
 		// D-E4/D-E6: pending jobs whose continuity hint names this member are
 		// denied with reason=evicted.
 		_ = s.disp.HintEvicted(rid)
