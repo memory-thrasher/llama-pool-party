@@ -57,7 +57,7 @@ func (s *Server) handleIntake(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad intake body: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	if err := validateJobIntake(ji); err != nil {
+	if err := validateJobIntake(&ji); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -147,15 +147,20 @@ update queue_jobs set request_id = null where id = %s and user_id = %s
 // insertJob stages one queue_jobs row (metadata only; the body follows over
 // PUT .../body). A same-(user_id, request_id) conflict is a no-op (D-G5).
 func (s *Server) insertJob(ctx context.Context, userID, routerID string, ji poolproto.JobIntake, jobID string) error {
+	priorityRank := 0 // column is NOT NULL DEFAULT 0; absent rank means default
+	if ji.PriorityRank != nil {
+		priorityRank = *ji.PriorityRank
+	}
 	return s.db.Exec(ctx, fmt.Sprintf(`
 insert into queue_jobs (id, user_id, class_id, priority, est_prompt_tokens, est_ctx_needed,
                        conv_key, status, request_id, originating_router_id, created_at,
-                       origin_template_hash)
-values (%s, %s, %s, %s, %d, %d, %s, 'pending', %s, %s, now(), %s)
+                       origin_template_hash, priority_rank)
+values (%s, %s, %s, %s, %d, %d, %s, 'pending', %s, %s, now(), %s, %d)
 on conflict (user_id, request_id) where request_id is not null do nothing`,
 		pooldb.UUID(jobID), pooldb.UUID(userID), pooldb.S(ji.Tag), pooldb.S(ji.Priority),
 		ji.EstPromptTokens, ji.EstCtxNeeded, optStr(ji.ConvKey),
-		pooldb.UUID(ji.RequestID), pooldb.UUID(routerID), optStr(ji.OriginTemplateHash)))
+		pooldb.UUID(ji.RequestID), pooldb.UUID(routerID), optStr(ji.OriginTemplateHash),
+		priorityRank))
 }
 
 // dedupeExisting returns the existing job id for (userID, requestID) and its
@@ -193,9 +198,17 @@ where cm.class_id = %s`, pooldb.S(classID)))
 	return n
 }
 
+// priority_rank clamp bounds (WS-28). Out-of-range is clamped, never rejected
+// (design Sec.3/Sec.7.4); the extension only emits its five in-range named levels.
+const (
+	priorityRankMin = -1000000
+	priorityRankMax = 1000000
+)
+
 // validateJobIntake enforces the catalog §4 constraints (metadata only; D-G5 id
-// key, D-C3 class tag, D-C6 priority).
-func validateJobIntake(ji poolproto.JobIntake) error {
+// key, D-C3 class tag, D-C6 priority). Takes a pointer so the WS-28 priority_rank
+// clamp normalizes the value in place before it is stored.
+func validateJobIntake(ji *poolproto.JobIntake) error {
 	if pooldb.UUID(ji.RequestID) == "NULL" {
 		return fmt.Errorf("intake: request_id is required and must be a uuid")
 	}
@@ -216,6 +229,16 @@ func validateJobIntake(ji poolproto.JobIntake) error {
 	}
 	if ji.OriginTemplateHash != nil && *ji.OriginTemplateHash != "" && !isHex64(*ji.OriginTemplateHash) {
 		return fmt.Errorf("intake: origin_template_hash must be 64 hex or null")
+	}
+	if ji.PriorityRank != nil {
+		v := *ji.PriorityRank
+		if v < priorityRankMin {
+			v = priorityRankMin
+		}
+		if v > priorityRankMax {
+			v = priorityRankMax
+		}
+		*ji.PriorityRank = v
 	}
 	return nil
 }

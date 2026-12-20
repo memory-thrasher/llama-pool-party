@@ -75,6 +75,7 @@ type jobState struct {
 	UserID          string
 	Tag             string
 	Priority        string
+	PriorityRank    int // WS-28: session queue priority; lower = higher, default 0; distinct from the Priority live/batch tier.
 	EstPromptTokens int
 	EstCtxNeeded    int
 	ConvKey         string // "" = null
@@ -635,9 +636,11 @@ func (d *Dispatcher) sweep() {
 // offered before any batch job. Inside each priority group the pick is the
 // same: warm-continuation jobs (isWarm) before the rest (D-E2 skip-the-line),
 // and for the rest the D-F3 fairness pick - among the topK oldest eligible
-// jobs, the user with the highest D-F2 ratio is served, at their oldest job
-// in the window (per-user FIFO - a user's jobs never reorder relative to each
-// other). Jobs parked until NextOfferAt are not eligible in either group.
+// jobs (plus any priority_rank < 0 job outside the window, WS-28), the user
+// with the highest D-F2 ratio is served, at their best-priority job in the
+// window (lowest priority_rank wins; tie -> oldest). A user's jobs reorder
+// only by their own priority_rank; the fairness ratio and live/batch tiers are
+// unchanged. Jobs parked until NextOfferAt are not eligible in either group.
 func pickFair(jobs map[string]*jobState, now time.Time, isWarm func(*jobState) bool, topK int, ratios func([]string) map[string]float64) *jobState {
 	if p := pickPriority(jobs, now, isWarm, topK, ratios, poolproto.PriorityLive); p != nil {
 		return p
@@ -672,23 +675,48 @@ func pickPriority(jobs map[string]*jobState, now time.Time, isWarm func(*jobStat
 	if len(eligible) == 0 {
 		return nil
 	}
-	// The fairness window: the k oldest eligible jobs (D-F3).
+	// The fairness window: the k oldest eligible jobs (D-F3). Sorted by age;
+	// this slice is never re-sorted afterward (WS-28 keeps the age window intact).
 	sort.Slice(eligible, func(i, j int) bool {
 		if !eligible[i].CreatedAt.Equal(eligible[j].CreatedAt) {
 			return eligible[i].CreatedAt.Before(eligible[j].CreatedAt)
 		}
 		return eligible[i].JobID < eligible[j].JobID
 	})
+	// WS-28 window exemption (decision F): a job strictly more urgent than the
+	// default (priority_rank < 0) bypasses the topK window so an urgent job can
+	// never be starved out. Snapshot the full sorted list, then rebuild the
+	// window as the topK prefix plus any urgent job that fell outside it.
 	if topK > 0 && len(eligible) > topK {
-		eligible = eligible[:topK]
+		all := eligible
+		inWindow := make(map[string]bool, topK)
+		for _, j := range all[:topK] {
+			inWindow[j.JobID] = true
+		}
+		windowed := make([]*jobState, 0, topK)
+		windowed = append(windowed, all[:topK]...)
+		for _, j := range all[topK:] {
+			if j.PriorityRank < 0 && !inWindow[j.JobID] {
+				windowed = append(windowed, j)
+			}
+		}
+		eligible = windowed
 	}
-	// Each user's oldest job in the window, in first-seen (oldest) order.
+	// Per-user representative, in first-seen order: best priority wins (lowest
+	// priority_rank), tie -> the user's oldest job. eligible is sorted oldest-
+	// first, so a user's first-seen job is also their oldest; oldestCreatedAt
+	// freezes that oldest CreatedAt so the cross-user tiebreak below does not
+	// drift when a newer urgent job replaces the representative.
 	oldest := make(map[string]*jobState, len(eligible))
+	oldestCreatedAt := make(map[string]time.Time, len(eligible))
 	order := make([]string, 0, len(eligible))
 	for _, j := range eligible {
-		if _, ok := oldest[j.UserID]; !ok {
+		if cur, ok := oldest[j.UserID]; !ok {
 			oldest[j.UserID] = j
+			oldestCreatedAt[j.UserID] = j.CreatedAt
 			order = append(order, j.UserID)
+		} else if j.PriorityRank < cur.PriorityRank {
+			oldest[j.UserID] = j
 		}
 	}
 	r := ratios(order)
@@ -696,7 +724,7 @@ func pickPriority(jobs map[string]*jobState, now time.Time, isWarm func(*jobStat
 	best := oldest[order[0]]
 	for _, u := range order[1:] {
 		if ru, rb := fairRatio(r, u), fairRatio(r, best.UserID); ru > rb ||
-			(ru == rb && oldest[u].CreatedAt.Before(best.CreatedAt)) {
+			(ru == rb && oldestCreatedAt[u].Before(oldestCreatedAt[best.UserID])) {
 			best = oldest[u]
 		}
 	}
@@ -1421,7 +1449,7 @@ func (d *Dispatcher) register(jobID string, errOut chan error) {
 	defer d.ack(errOut, nil)
 	rows, err := d.db.Query(context.Background(), fmt.Sprintf(`
 select user_id, class_id, priority, est_prompt_tokens, est_ctx_needed, conv_key,
-       status, originating_router_id, serving_router_id, created_at, origin_template_hash
+       status, originating_router_id, serving_router_id, created_at, origin_template_hash, priority_rank
 from queue_jobs where id = %s`, pooldb.UUID(jobID)))
 	if err != nil {
 		d.ack(errOut, fmt.Errorf("dispatch register %s: %w", jobID, err))
@@ -1433,7 +1461,7 @@ from queue_jobs where id = %s`, pooldb.UUID(jobID)))
 	}
 	r := rows[0]
 	f := strings.Split(r, ",")
-	if len(f) < 11 {
+	if len(f) < 12 {
 		d.ack(errOut, fmt.Errorf("dispatch: bad job row %s: %q", jobID, r))
 		return
 	}
@@ -1449,6 +1477,7 @@ from queue_jobs where id = %s`, pooldb.UUID(jobID)))
 		OriginRouter: f[7],
 		CreatedAt:    created, UserCreatedAt: created,
 		OriginTemplateHash: f[10],
+		PriorityRank:       atoiCell(f[11]),
 	}
 	if err := d.fixUserCreatedAt(d.jobs[jobID]); err != nil {
 		d.logf("dispatch: fix user created_at for job %s: %v", jobID, err)

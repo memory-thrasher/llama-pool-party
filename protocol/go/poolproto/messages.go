@@ -208,6 +208,11 @@ type JobIntake struct {
 	// member's chat template, or nil when the origin has no local member for
 	// the class. Optional; an old coordinator ignores the field.
 	OriginTemplateHash *string `json:"origin_template_hash"`
+
+	// PriorityRank (WS-28): session-level queue priority, orthogonal to the
+	// Priority tier above. Lower = higher priority; 0 is the default. Nil when
+	// the caller did not set one (an old coordinator ignores the field).
+	PriorityRank *int `json:"priority_rank"`
 }
 
 // ClassAdvertisement is the body of GET /pool/classes (catalog §6, D-C8).

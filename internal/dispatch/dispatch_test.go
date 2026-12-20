@@ -251,6 +251,82 @@ func TestPickFair_Fairness(t *testing.T) {
 	}
 }
 
+// TestPickFair_PriorityRank pins the WS-28 session-priority pick: within a
+// user the representative is the best-priority job (lowest priority_rank, tie
+// -> oldest); a priority_rank < 0 job bypasses the topK window (decision F);
+// and the cross-user ratio tie still compares each user's OLDEST job (frozen),
+// not the possibly-replaced representative (PA-IM F1).
+func TestPickFair_PriorityRank(t *testing.T) {
+	now := time.Now()
+	mk := func(id, user string, created time.Time, rank int) *jobState {
+		return &jobState{JobID: id, UserID: user, Status: stPending, CreatedAt: created, PriorityRank: rank}
+	}
+	cases := []struct {
+		name   string
+		jobs   map[string]*jobState
+		topK   int
+		ratios map[string]float64
+		want   string
+	}{
+		{
+			name: "within a user the urgent job is the representative",
+			jobs: map[string]*jobState{
+				"normal": mk("normal", "u", now.Add(-3*time.Second), 0),
+				"urgent": mk("urgent", "u", now.Add(-1*time.Second), -100),
+			},
+			ratios: map[string]float64{},
+			want:   "urgent",
+		},
+		{
+			name: "lower number wins: default 0 outranks backburner +100",
+			jobs: map[string]*jobState{
+				"backburner": mk("backburner", "u", now.Add(-3*time.Second), 100),
+				"normal":     mk("normal", "u", now.Add(-1*time.Second), 0),
+			},
+			ratios: map[string]float64{},
+			want:   "normal",
+		},
+		{
+			name: "urgent job outside the topK window is exempted and wins on ratio",
+			jobs: map[string]*jobState{
+				"old1":   mk("old1", "uA", now.Add(-5*time.Second), 0),
+				"old2":   mk("old2", "uB", now.Add(-4*time.Second), 0),
+				"urgent": mk("urgent", "uC", now.Add(-1*time.Second), -100),
+			},
+			topK: 2,
+			ratios: map[string]float64{"uA": 1.0, "uB": 1.0, "uC": 100},
+			want: "urgent",
+		},
+		{
+			name: "ratio tie compares each user's OLDEST job, not the urgent representative (frozen tiebreak)",
+			jobs: map[string]*jobState{
+				"oldA":    mk("oldA", "uA", now.Add(-5*time.Second), 0),
+				"oldB":    mk("oldB", "uB", now.Add(-3*time.Second), 0),
+				"urgentA": mk("urgentA", "uA", now.Add(-1*time.Second), -100),
+			},
+			ratios: map[string]float64{"uA": 1.0, "uB": 1.0},
+			want:   "urgentA",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ratios := tc.ratios
+			topK := tc.topK
+			if topK <= 0 {
+				topK = 10
+			}
+			got := pickFair(tc.jobs, now, func(*jobState) bool { return false }, topK,
+				func([]string) map[string]float64 { return ratios })
+			if got == nil {
+				t.Fatalf("pickFair = nil, want %q", tc.want)
+			}
+			if got.JobID != tc.want {
+				t.Fatalf("pickFair = %q, want %q", got.JobID, tc.want)
+			}
+		})
+	}
+}
+
 // TestRunningCapFor pins the D-G2 amendment (2026-11-12, KI-1): the running
 // cap scales with the estimated prompt - a large prompt takes minutes to
 // evaluate and produces no response lines meanwhile (incident: 185981 tokens

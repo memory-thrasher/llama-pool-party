@@ -29,6 +29,10 @@
       "type": "string",
       "enum": ["live", "batch"]
     },
+    "priority_rank": {
+      "description": "WS-28: session-level queue priority, orthogonal to the priority tier above. Lower = higher priority; 0 is the default. Reorders a user's queue within a tier only (fairness and tiering unchanged). Optional and additive; an old coordinator ignores the field. null when the caller did not set one.",
+      "type": ["integer", "null"]
+    },
     "conv_key": {
       "description": "Continuity key if known: SHA-256 (64 hex) of the first 8 KiB of the raw client payload (D-E1). null for new conversations and batch items.",
       "type": ["string", "null"],

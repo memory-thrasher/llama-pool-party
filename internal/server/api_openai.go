@@ -225,7 +225,7 @@ func (s *Server) serveChatCompletion(w http.ResponseWriter, r *http.Request, use
 	if pooldb.UUID(ji.RequestID) == "NULL" {
 		ji.RequestID = pooldb.NewUUID()
 	}
-	if err := validateJobIntake(ji); err != nil {
+	if err := validateJobIntake(&ji); err != nil {
 		writeOAIError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}

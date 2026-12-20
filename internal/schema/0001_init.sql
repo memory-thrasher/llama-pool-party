@@ -214,13 +214,15 @@ create index if not exists portal_sessions_expires_idx on portal_sessions (expir
 comment on table portal_sessions is 'Portal cookie sessions; sha256 of the cookie value only (D-J2).';
 
 -- v1 amendment (pre-release, WS-14): per-user priority model list (D-D5).
--- Stored here; honored in dispatch from WS-15/follow-up.
+-- D-D5 corrected (WS-28): stored and portal-editable, but NOT honored by dispatch.
+-- This is a dangling feature -- priority_models has no dispatch consumer; the
+-- WS-28 priority_rank column is the actual queue-priority mechanism.
 create table if not exists user_settings (
     user_id         uuid primary key references users(id) on delete cascade,
     priority_models text[] not null default '{}',
     updated_at      timestamptz not null default now()
 );
-comment on table user_settings is 'Per-user settings; priority_models (D-D5) honored in dispatch from WS-15.';
+comment on table user_settings is 'Per-user settings; priority_models (D-D5) is stored/portal-editable but NOT honored by dispatch (dangling; see WS-28 priority_rank).';
 
 -- Seed rows: the six default size classes (D-B3).
 -- min inclusive, max exclusive; xs has no min; 2xl has no max.
@@ -285,3 +287,9 @@ create table if not exists router_speed_samples (
 );
 create index if not exists router_speed_samples_router_ts_idx on router_speed_samples (router_id, ts);
 comment on table router_speed_samples is '1 s live-speed samples (gen_tps + busy slots) per router/model; ~24 h raw retention for the live fleet view.';
+
+-- WS-28 amendment (session-level queue priority): priority_rank is an orthogonal
+-- dimension to the live/batch priority tier above. Lower = higher priority; default
+-- 0. It reorders a user's queue WITHIN a tier only -- the D-F2 fairness ratio and the
+-- live/batch tiers are unchanged. Append-only; rollback: DROP COLUMN priority_rank.
+alter table queue_jobs add column if not exists priority_rank int not null default 0;

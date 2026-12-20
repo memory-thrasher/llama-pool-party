@@ -4,6 +4,7 @@
   "est_prompt_tokens": 1200,
   "est_ctx_needed": 4096,
   "priority": "live",
+  "priority_rank": 0,
   "conv_key": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
   "client_hint": "pi",
   "origin_template_hash": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"

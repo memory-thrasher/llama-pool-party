@@ -47,8 +47,7 @@
   <div class="card narrow">
     <h2>priority models</h2>
     <p class="dim">
-      one model name per line, in order of preference. used to pick among your loaded models
-      when several are free.
+      one model name per line, in order of preference. stored only; not used by dispatch yet.
     </p>
     <form onsubmit={save} class="stack">
       <textarea rows="8" spellcheck="false" placeholder="model-a&#10;model-b" bind:value={lines} class="mono"></textarea>
@@ -57,7 +56,7 @@
         <span class="dim ok">{status}</span>
         <span class="err">{err}</span>
       </div>
-      <p class="dim note">saved; dispatch honors this list in a later release.</p>
+      <p class="dim note">saved, but not honored by dispatch (D-D5 is stored-only; see the WS-28 priority_rank for real queue priority).</p>
     </form>
   </div>
 {/if}

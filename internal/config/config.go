@@ -49,7 +49,8 @@ const (
 	// recent history (default 7 days).
 	DefaultFairWindowMS = 604800000
 	// DefaultFairTopK is the D-F3 selection window (POOL_FAIR_TOPK): the
-	// fairness pick considers the k oldest eligible pending jobs.
+	// fairness pick considers the k oldest eligible pending jobs, plus any
+	// priority_rank < 0 job outside the window (WS-28 exemption).
 	DefaultFairTopK = 10
 	// DefaultParkBackoffMS is the base backoff between re-offers of a parked
 	// job (POOL_PARK_BACKOFF_MS); it doubles per consecutive park, capped at

@@ -141,6 +141,9 @@ func TestApplyTwiceScratchDB(t *testing.T) {
 	checkCount("select count(*) from users where email = 'admin'", "1")
 	// 5. WS-08: the D-E6 continuity metrics columns exist on records.
 	checkCount("select count(*) from information_schema.columns where table_name = 'records' and column_name in ('cont_outcome', 'cont_reason')", "2")
+	// 6. WS-28: the priority_rank column exists on queue_jobs with default 0.
+	checkCount("select count(*) from information_schema.columns where table_name = 'queue_jobs' and column_name = 'priority_rank'", "1")
+	checkCount("select count(*) from information_schema.columns where table_name = 'queue_jobs' and column_name = 'priority_rank' and column_default = '0'", "1")
 }
 
 // bootstrapSQLPath locates sql/bootstrap_admin.sql relative to this source file.
