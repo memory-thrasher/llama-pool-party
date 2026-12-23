@@ -29,6 +29,10 @@ type fleetModel struct {
 	// from the most recent sample - the fresh parallelism reading.
 	LiveTokS *float64 `json:"live_tok_s,omitempty"`
 	LiveBusy *int     `json:"live_busy,omitempty"`
+	// Gpu is the Vulkan display name of the physical GPU this model runs on
+	// (e.g. "Radeon AI PRO R9700"), so the fleet card shows which card the
+	// slots/tok-s belong to. Empty when the router could not resolve it.
+	Gpu string `json:"gpu,omitempty"`
 }
 
 type fleetMetrics struct {
@@ -53,13 +57,14 @@ type fleetSpark struct {
 }
 
 type fleetRouter struct {
-	ID        string        `json:"id"`
-	Name      string        `json:"name"`
-	Status    string        `json:"status"`
-	LastSeen  string        `json:"last_seen,omitempty"`
-	Models    []fleetModel  `json:"models"`
-	Metrics   *fleetMetrics `json:"metrics"`
-	Sparkline *fleetSpark   `json:"sparkline"`
+	ID          string        `json:"id"`
+	Name        string        `json:"name"`
+	MachineName string        `json:"machine_name,omitempty"` // routers sharing this render as one card
+	Status      string        `json:"status"`
+	LastSeen    string        `json:"last_seen,omitempty"`
+	Models      []fleetModel  `json:"models"`
+	Metrics     *fleetMetrics `json:"metrics"`
+	Sparkline   *fleetSpark   `json:"sparkline"`
 }
 
 type fleetClass struct {
@@ -92,7 +97,7 @@ func (s *Server) handlePortalFleet(w http.ResponseWriter, r *http.Request) {
 
 	// 1. all routers (every member), oldest first
 	rrows, err := s.db.Query(ctx, `
-select format('%s' || chr(1) || '%s', id, coalesce(router_name, ''))
+select format('%s' || chr(1) || '%s' || chr(1) || '%s', id, coalesce(router_name, ''), coalesce(machine_name, ''))
 from routers where deleted_at is null order by created_at`)
 	if err != nil {
 		http.Error(w, "fleet: routers", http.StatusInternalServerError)
@@ -100,6 +105,7 @@ from routers where deleted_at is null order by created_at`)
 	}
 	routerIDs := []string{}
 	nameByID := map[string]string{}
+	machineByID := map[string]string{}
 	for _, row := range rrows {
 		parts := strings.Split(row, "\x01")
 		if len(parts) < 2 {
@@ -107,6 +113,9 @@ from routers where deleted_at is null order by created_at`)
 		}
 		routerIDs = append(routerIDs, parts[0])
 		nameByID[parts[0]] = parts[1]
+		if len(parts) >= 3 {
+			machineByID[parts[0]] = parts[2]
+		}
 	}
 
 	// effective tokens/s per (router, model): median achieved throughput over the
@@ -166,8 +175,8 @@ group by router_id, model_id`); serr == nil {
 	if len(routerIDs) > 0 {
 		// one query; the model_id / status have no commas in practice, but use chr(1) to be safe
 		mrows, err := s.db.Query(ctx, fmt.Sprintf(`
-select format('%%s' || chr(1) || '%%s' || chr(1) || '%%s' || chr(1) || '%%s' || chr(1) || '%%s',
-               rm.router_id, rm.model_id, rm.busy_slots, rm.n_slots, rm.status)
+select format('%%s' || chr(1) || '%%s' || chr(1) || '%%s' || chr(1) || '%%s' || chr(1) || '%%s' || chr(1) || '%%s',
+               rm.router_id, rm.model_id, rm.busy_slots, rm.n_slots, rm.status, coalesce(rm.gpu, ''))
 from router_models rm
 join routers rt on rt.id = rm.router_id
 where rt.deleted_at is null and rm.status in ('loaded','excluded')
@@ -175,10 +184,10 @@ order by rm.model_id, rm.router_id`))
 		if err == nil {
 			for _, row := range mrows {
 				parts := strings.Split(row, "\x01")
-				if len(parts) < 5 {
+				if len(parts) < 6 {
 					continue
 				}
-				m := fleetModel{ModelID: parts[1], Status: parts[4]}
+				m := fleetModel{ModelID: parts[1], Status: parts[4], Gpu: parts[5]}
 				m.BusySlots, _ = strconv.Atoi(parts[2])
 				m.NSlots, _ = strconv.Atoi(parts[3])
 				if v, ok := tokSByRM[parts[0]+"\x01"+parts[1]]; ok {
@@ -284,7 +293,7 @@ from router_metrics_history order by ts desc limit 512`)
 
 	// 5. assemble the router cards (newest history first -> reverse for a left-to-right line)
 	for _, rid := range routerIDs {
-		rt := fleetRouter{ID: rid, Name: nameByID[rid], Models: modelsByRouter[rid]}
+		rt := fleetRouter{ID: rid, Name: nameByID[rid], MachineName: machineByID[rid], Models: modelsByRouter[rid]}
 		if rt.Models == nil {
 			rt.Models = []fleetModel{}
 		}

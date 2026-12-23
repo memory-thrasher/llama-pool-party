@@ -40,13 +40,13 @@ func (s *Server) handleTypedEvent(r *http.Request, w http.ResponseWriter, userID
 	switch ev.Type {
 	case poolproto.TypeHandshake:
 		hs := typed.(*poolproto.Handshake)
-		if s.handleHandshakeOrCapacity(r, w, userID, hs.RouterID, hs.RouterName, hs.Software, hs.Models) {
+		if s.handleHandshakeOrCapacity(r, w, userID, hs.RouterID, hs.RouterName, hs.MachineName, hs.Software, hs.Models) {
 			ok()
 		}
 
 	case poolproto.TypeCapacity:
 		cap := typed.(*poolproto.Capacity)
-		if s.handleHandshakeOrCapacity(r, w, userID, cap.RouterID, "", "", cap.Models) {
+		if s.handleHandshakeOrCapacity(r, w, userID, cap.RouterID, "", "", "", cap.Models) {
 			ok()
 		}
 
@@ -228,7 +228,7 @@ func (s *Server) routerOwnsJob(r *http.Request, w http.ResponseWriter, job jobRo
 
 // handleHandshakeOrCapacity upserts the routers row (owner = token's user) and
 // replaces the router's router_models + class_members (handshake and capacity
-func (s *Server) handleHandshakeOrCapacity(r *http.Request, w http.ResponseWriter, userID, routerID, routerName, software string, models []poolproto.ModelEntry) bool {
+func (s *Server) handleHandshakeOrCapacity(r *http.Request, w http.ResponseWriter, userID, routerID, routerName, machineName, software string, models []poolproto.ModelEntry) bool {
 	rid := routerID
 	if pooldb.UUID(rid) == "NULL" {
 		http.Error(w, "invalid router_id", http.StatusBadRequest)
@@ -256,15 +256,16 @@ func (s *Server) handleHandshakeOrCapacity(r *http.Request, w http.ResponseWrite
 		name = "router-" + rid[:8]
 	}
 	if err := s.db.Exec(r.Context(), fmt.Sprintf(`
-insert into routers (id, owner_id, router_name, software, last_seen_at)
-values (%s, %s, %s, %s, now())
+insert into routers (id, owner_id, router_name, machine_name, software, last_seen_at)
+values (%s, %s, %s, %s, %s, now())
 on conflict (id) do update set
   owner_id = excluded.owner_id,
   router_name = coalesce(excluded.router_name, routers.router_name),
+  machine_name = coalesce(nullif(excluded.machine_name, ''), routers.machine_name),
   software = coalesce(excluded.software, routers.software),
   last_seen_at = excluded.last_seen_at,
   deleted_at = null`,
-		pooldb.UUID(rid), pooldb.UUID(userID), pooldb.S(name), pooldb.S(software))); err != nil {
+		pooldb.UUID(rid), pooldb.UUID(userID), pooldb.S(name), pooldb.S(machineName), pooldb.S(software))); err != nil {
 		s.logf("events: routers upsert: %v", err)
 	}
 	s.rebuildModels(r, rid, models)
@@ -280,14 +281,14 @@ func (s *Server) rebuildModels(r *http.Request, routerID string, models []poolpr
 	}
 	for _, m := range models {
 		stmt := fmt.Sprintf(`
-	insert into router_models (router_id, model_id, tags, n_ctx, n_embd, n_slots, busy_slots, status, vram_mb, updated_at)
-	values (%s, %s, %s, %d, %d, %d, %d, %s, %s, now())
+	insert into router_models (router_id, model_id, tags, n_ctx, n_embd, n_slots, busy_slots, status, vram_mb, gpu, updated_at)
+	values (%s, %s, %s, %d, %d, %d, %d, %s, %s, %s, now())
 	on conflict (router_id, model_id) do update set
 	tags = excluded.tags, n_ctx = excluded.n_ctx, n_embd = excluded.n_embd,
 	n_slots = excluded.n_slots, busy_slots = excluded.busy_slots,
-	status = excluded.status, vram_mb = excluded.vram_mb, updated_at = excluded.updated_at`,
+	status = excluded.status, vram_mb = excluded.vram_mb, gpu = excluded.gpu, updated_at = excluded.updated_at`,
 			pooldb.UUID(rid), pooldb.S(m.ModelID), textArrayLiteral(m.Tags), m.NCtx, m.NEmbD, m.NSlots, m.BusySlots,
-			pooldb.S(m.Status), vramLiteral(m.VramMB))
+			pooldb.S(m.Status), vramLiteral(m.VramMB), pooldb.S(m.Gpu))
 		if err := s.db.Exec(r.Context(), stmt); err != nil {
 			s.logf("events: router_models upsert for %s: %v", rid, err)
 		}

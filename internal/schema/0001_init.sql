@@ -293,3 +293,11 @@ comment on table router_speed_samples is '1 s live-speed samples (gen_tps + busy
 -- 0. It reorders a user's queue WITHIN a tier only -- the D-F2 fairness ratio and the
 -- live/batch tiers are unchanged. Append-only; rollback: DROP COLUMN priority_rank.
 alter table queue_jobs add column if not exists priority_rank int not null default 0;
+
+-- fleet machine grouping + GPU labels: routers on one host share a machine_name
+-- (the hostname, or a --machine-name override) so the fleet dashboard renders one
+-- card per machine; distinct values split them back out. router_models.gpu carries
+-- each model's Vulkan display name so the card shows which physical GPU its
+-- slots/tok-s run on. Append-only; rollback: DROP COLUMN.
+alter table routers add column if not exists machine_name text;
+alter table router_models add column if not exists gpu text;

@@ -72,16 +72,18 @@ type ModelEntry struct {
 	BusySlots int      `json:"busy_slots"`
 	Status    string   `json:"status"` // ModelLoaded | ModelExcluded
 	VramMB    *int     `json:"vram_mb"`
+	Gpu       string   `json:"gpu,omitempty"` // Vulkan display name of the physical GPU this model runs on
 }
 
 // Handshake is the first envelope the router sends after subscribing
 // (catalog §3.1).
 type Handshake struct {
-	Proto      int          `json:"proto"` // const 1 in protocol v1
-	RouterID   string       `json:"router_id"`
-	RouterName string       `json:"router_name"`
-	Software   string       `json:"software"`
-	Models     []ModelEntry `json:"models"`
+	Proto       int          `json:"proto"` // const 1 in protocol v1
+	RouterID    string       `json:"router_id"`
+	RouterName  string       `json:"router_name"`
+	MachineName string       `json:"machine_name,omitempty"` // hostname; routers sharing it group into one fleet card
+	Software    string       `json:"software"`
+	Models      []ModelEntry `json:"models"`
 }
 
 // Capacity reports a membership/capacity change (catalog §3.2).
