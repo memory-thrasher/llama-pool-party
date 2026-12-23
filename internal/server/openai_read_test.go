@@ -55,6 +55,7 @@ func ws20Classes(t *testing.T, env *e2eEnv) {
 	frA := NewFakeRouter(env.baseURL, env.token, "ws20-a", "ws20-a")
 	frA.LoadModel("md-a", []string{"pool-text-md"}, 32768, 1, 0, poolproto.ModelLoaded)
 	frA.LoadModel("sm-a", []string{"pool-text-sm"}, 8192, 1, 0, poolproto.ModelLoaded)
+	frA.LoadModel("img-a", []string{"pool-image-text-md"}, 262144, 1, 0, poolproto.ModelLoaded)
 	must(t, frA.Connect(ctx))
 	frB := NewFakeRouter(env.baseURL, env.token, "ws20-b", "ws20-b")
 	frB.LoadModel("md-b", []string{"pool-text-md"}, 131072, 1, 0, poolproto.ModelLoaded)

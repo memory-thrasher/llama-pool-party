@@ -8,21 +8,21 @@ type inviteUserReq struct {
 }
 
 type userResponse struct {
-	ID          string `json:"id"`
-	Email       string `json:"email"`
-	DisplayName string `json:"display_name"`
-	Role        string `json:"role"`
-	Status      string `json:"status"`
-	CreatedAt   string `json:"created_at"`
-	ActivatedAt string `json:"activated_at,omitempty"`
+	ID          string          `json:"id"`
+	Email       string          `json:"email"`
+	DisplayName string          `json:"display_name"`
+	Role        string          `json:"role"`
+	Status      string          `json:"status"`
+	CreatedAt   string          `json:"created_at"`
+	ActivatedAt string          `json:"activated_at,omitempty"`
 	Tokens      []tokenResponse `json:"tokens,omitempty"`
 }
 
 type tokenResponse struct {
-	ID         string `json:"id"` // needed by the revoke endpoints
-	Name       string `json:"name"`
-	CreatedAt  string `json:"created_at"`
-	RevokedAt  string `json:"revoked_at,omitempty"`
+	ID        string `json:"id"` // needed by the revoke endpoints
+	Name      string `json:"name"`
+	CreatedAt string `json:"created_at"`
+	RevokedAt string `json:"revoked_at,omitempty"`
 }
 
 type inviteUserResp struct {
@@ -67,18 +67,27 @@ type oaiModelPool struct {
 	MaxCtx      int `json:"max_ctx"`
 }
 
+// oaiArchitecture mirrors the router's per-model architecture object
+// (server-models.cpp): input_modalities drives client capability detection
+// (pi's read tool strips images for models without "image" in input).
+type oaiArchitecture struct {
+	InputModalities  []string `json:"input_modalities"`
+	OutputModalities []string `json:"output_modalities"`
+}
+
 // oaiModel is one GET /models entry: a pool class advertised as loaded.
 type oaiModel struct {
-	ID            string         `json:"id"`
-	Aliases       []string       `json:"aliases"`
-	Tags          []string       `json:"tags"`
-	Object        string         `json:"object"`
-	OwnedBy       string         `json:"owned_by"`
-	Created       int64          `json:"created"`
-	Status        oaiModelStatus `json:"status"`
-	ContextLength int            `json:"context_length"`
-	Meta          oaiModelMeta   `json:"meta"`
-	Pool          oaiModelPool   `json:"pool"`
+	ID            string          `json:"id"`
+	Aliases       []string        `json:"aliases"`
+	Tags          []string        `json:"tags"`
+	Object        string          `json:"object"`
+	OwnedBy       string          `json:"owned_by"`
+	Created       int64           `json:"created"`
+	Status        oaiModelStatus  `json:"status"`
+	Architecture  oaiArchitecture `json:"architecture"`
+	ContextLength int             `json:"context_length"`
+	Meta          oaiModelMeta    `json:"meta"`
+	Pool          oaiModelPool    `json:"pool"`
 }
 
 type oaiModelList struct {

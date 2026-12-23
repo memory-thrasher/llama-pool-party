@@ -61,10 +61,19 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	now := time.Now().Unix()
 	out := oaiModelList{Data: []oaiModel{}, Object: "list"}
 	for _, a := range ads {
+		// capability follows the class, not the member: an image-text class
+		// advertises image input; a text-only class never does, even when its
+		// members happen to be vision-capable (owner decision 2026-12-23).
+		// Mirrors the router's synthesis in server-models.cpp.
+		inputModalities := []string{"text"}
+		if strings.HasPrefix(a.Tag, "pool-image-") {
+			inputModalities = append(inputModalities, "image")
+		}
 		out.Data = append(out.Data, oaiModel{
 			ID: a.Tag, Aliases: []string{}, Tags: []string{a.Tag},
 			Object: "model", OwnedBy: "llamacpp", Created: now,
 			Status:        oaiModelStatus{Value: "loaded", Args: ""},
+			Architecture:  oaiArchitecture{InputModalities: inputModalities, OutputModalities: []string{"text"}},
 			ContextLength: a.AdvertisedCtx,
 			Meta:          oaiModelMeta{NCtx: a.AdvertisedCtx, NCtxTrain: a.AdvertisedCtx},
 			Pool:          oaiModelPool{MemberCount: a.MemberCount, MinCtx: a.MinCtx, MaxCtx: a.MaxCtx},

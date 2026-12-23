@@ -7,6 +7,7 @@
     "owned_by": "llamacpp",
     "created": 0,
     "status": {"value": "loaded", "args": ""},
+    "architecture": {"input_modalities": ["text"], "output_modalities": ["text"]},
     "context_length": 131072,
     "meta": {"n_ctx": 131072, "n_ctx_train": 131072},
     "pool": {"member_count": 2, "min_ctx": 32768, "max_ctx": 131072}
@@ -19,8 +20,22 @@
     "owned_by": "llamacpp",
     "created": 0,
     "status": {"value": "loaded", "args": ""},
+    "architecture": {"input_modalities": ["text"], "output_modalities": ["text"]},
     "context_length": 8192,
     "meta": {"n_ctx": 8192, "n_ctx_train": 8192},
     "pool": {"member_count": 1, "min_ctx": 8192, "max_ctx": 8192}
+  },
+  {
+    "id": "pool-image-text-md",
+    "aliases": [],
+    "tags": ["pool-image-text-md"],
+    "object": "model",
+    "owned_by": "llamacpp",
+    "created": 0,
+    "status": {"value": "loaded", "args": ""},
+    "architecture": {"input_modalities": ["text", "image"], "output_modalities": ["text"]},
+    "context_length": 262144,
+    "meta": {"n_ctx": 262144, "n_ctx_train": 262144},
+    "pool": {"member_count": 1, "min_ctx": 262144, "max_ctx": 262144}
   }
 ]
