@@ -4,6 +4,7 @@
   let fleet = $state(null); // {routers, classes}
   let msg = $state('');
   let refreshed = $state(''); // last refresh age anchor
+  let queue = $state(null); // {panels: [{name, score, jobs}]}
   let timer = null;
 
   async function load() {
@@ -19,6 +20,8 @@
     } else {
       msg = 'fleet refresh failed (' + status + ')';
     }
+    const q = await api.queue();
+    if (q.status === 200) queue = q.data;
   }
 
   function start() {
@@ -52,6 +55,34 @@
   function busyOf(m) {
     return m.live_busy != null ? m.live_busy : m.busy_slots;
   }
+  // fmtWaiting: a compact age for how long a job has been queued
+  function fmtWaiting(s) {
+    if (s == null) return '-';
+    if (s < 60) return s + 's';
+    if (s < 3600) return Math.floor(s / 60) + 'm';
+    return Math.floor(s / 3600) + 'h' + Math.floor((s % 3600) / 60) + 'm';
+  }
+
+  // group routers that share a machine_name into a single fleet card. the
+  // machine-wide stats (cpu/memory/gpu/disks) render once; only the
+  // per-router workload (models, instances) repeats. routers without a
+  // machine_name fall back to their own name so they still get a card.
+  function groupByMachine(routers) {
+    const groups = [];
+    const index = new Map();
+    for (const r of routers) {
+      const key = r.machine_name || r.name;
+      if (!index.has(key)) {
+        index.set(key, groups.length);
+        groups.push({ name: key, routers: [], online: false, metrics: null });
+      }
+      const g = groups[index.get(key)];
+      g.routers.push(r);
+      if (r.status === 'online') g.online = true;
+      if (!g.metrics && r.metrics) g.metrics = r.metrics;
+    }
+    return groups;
+  }
 
   // lifecycle
   $effect(() => {
@@ -64,112 +95,49 @@
 
 {#if $me && $me.user}
   {#if fleet}
-    <div class="grid">
-      <div class="card">
-        <h2>fleet <span class="dim">{fleet.routers.length} routers</span></h2>
-        <p class="dim note">
-          live system stats for every member. refreshed every 2s; last at
-          {refreshed ? new Date(refreshed).toLocaleTimeString() : '-'}.
-        </p>
-      </div>
+    <div class="card">
+      <h2>fleet <span class="dim">{fleet.routers.length} routers</span></h2>
+      <p class="dim note">
+        live system stats for every member. refreshed every 2s; last at
+        {refreshed ? new Date(refreshed).toLocaleTimeString() : '-'}.
+      </p>
+    </div>
 
-      {#each fleet.routers as r (r.id)}
+    <div class="grid fleet">
+      {#each groupByMachine(fleet.routers) as g (g.name)}
         <div class="card">
-          <h2>{r.name} <span class="dot" class:online={r.status === 'online'}></span>
-            <span class="dim">{r.status}</span>
+          <h2>{g.name} <span class="dot" class:online={g.online}></span>
+            <span class="dim">{g.online ? 'online' : 'offline'} &middot; {g.routers.length} router{g.routers.length > 1 ? 's' : ''}</span>
           </h2>
 
-          <h3 class="sub">models</h3>
-          {#if r.models.length === 0}
-            <p class="dim">none loaded.</p>
-          {:else}
-            <table>
-              <thead><tr><th>model</th><th>slots</th><th>t/s</th><th>state</th></tr></thead>
-              <tbody>
-                {#each r.models as m (m.model_id)}
-                  {@const busy = busyOf(m)}
-                  <tr>
-                    <td class="mono">{m.model_id}</td>
-                    <td>
-                      {busy}/{m.n_slots}
-                      <div class="bar"><div class="bar-fill" style="width:{m.n_slots ? (busy / m.n_slots) * 100 : 0}%"></div></div>
-                    </td>
-                    <td class="mono">{effToks(m)}</td>
-                    <td class="dim">{m.status}</td>
-                  </tr>
-                {/each}
-              </tbody>
-            </table>
-          {/if}
-
-          {#if r.metrics}
-            <h3 class="sub">cpu</h3>
-            <div class="bar big"><div class="bar-fill" style="width:{r.metrics.cpu_util}%"></div></div>
-            <p class="dim">
-              {r.metrics.cpu_util.toFixed(1)}% &middot; load {r.metrics.cpu_load.map(x => x.toFixed(2)).join(' / ')}
-              {#if r.metrics.cpu_temp != null}&middot; {r.metrics.cpu_temp.toFixed(0)}&deg;C{/if}
-            </p>
-
-            <h3 class="sub">memory</h3>
-            <div class="bar big"><div class="bar-fill" style="width:{pct(r.metrics.mem_used_mb, r.metrics.mem_total_mb)}%"></div></div>
-            <p class="dim">{gb(r.metrics.mem_used_mb)} / {gb(r.metrics.mem_total_mb)} RAM &middot; swap {gb(r.metrics.swap_used_mb)}</p>
-
-            {#if (r.metrics.gpus || []).length}
-              <h3 class="sub">gpu</h3>
+          {#each g.routers as r (r.id)}
+            {#if g.routers.length > 1}
+              <h3 class="sub">{r.name}</h3>
+            {/if}
+            {#if r.models.length === 0}
+              <p class="dim">none loaded.</p>
+            {:else}
               <table>
-                <thead><tr><th></th><th>util</th><th>mem</th><th>temp</th><th>power</th><th>clock</th></tr></thead>
+                <thead><tr><th>model</th><th>gpu</th><th>slots</th><th>t/s</th><th>state</th></tr></thead>
                 <tbody>
-                  {#each r.metrics.gpus as g, gi (gi)}
+                  {#each r.models as m (m.model_id)}
+                    {@const busy = busyOf(m)}
                     <tr>
-                      <td>{g.label}</td>
+                      <td class="mono">{m.model_id}</td>
+                      <td class="dim">{m.gpu || '-'}</td>
                       <td>
-                        {g.util}%
-                        <div class="bar"><div class="bar-fill" style="width:{g.util}%"></div></div>
+                        {busy}/{m.n_slots}
+                        <div class="bar"><div class="bar-fill" style="width:{m.n_slots ? (busy / m.n_slots) * 100 : 0}%"></div></div>
                       </td>
-                      <td class="mono">{gb(g.mem_used_mb)}/{gb(g.mem_total_mb)}</td>
-                      <td>{g.temp_c != null ? g.temp_c.toFixed(0) + '\u00b0C' : '-'}</td>
-                      <td>{g.power_w != null ? g.power_w.toFixed(0) + 'W' : '-'}</td>
-                      <td>{g.clock_mhz != null ? g.clock_mhz + 'M' : '-'}</td>
+                      <td class="mono">{effToks(m)}</td>
+                      <td class="dim">{m.status}</td>
                     </tr>
                   {/each}
                 </tbody>
               </table>
             {/if}
 
-            {#if (r.metrics.disks || []).length}
-              <h3 class="sub">disks</h3>
-              <table>
-                <thead><tr><th></th><th>used</th><th>size</th></tr></thead>
-                <tbody>
-                  {#each r.metrics.disks as d, di (di)}
-                    <tr>
-                      <td>{d.label}</td>
-                      <td>
-                        {d.pct.toFixed(0)}%
-                        <div class="bar"><div class="bar-fill" style="width:{d.pct}%"></div></div>
-                      </td>
-                      <td class="mono">{gb(d.used_mb)}/{gb(d.size_mb)}</td>
-                    </tr>
-                  {/each}
-                </tbody>
-              </table>
-              {#if (r.metrics.io || []).length}
-                <table>
-                  <thead><tr><th>disk io</th><th>read</th><th>write</th></tr></thead>
-                  <tbody>
-                    {#each r.metrics.io as o, oi (oi)}
-                      <tr>
-                        <td class="mono">{o.device}</td>
-                        <td class="mono">{mbs(o.r_mb_s)} MB/s</td>
-                        <td class="mono">{mbs(o.w_mb_s)} MB/s</td>
-                      </tr>
-                    {/each}
-                  </tbody>
-                </table>
-              {/if}
-            {/if}
-
-            {#if (r.metrics.procs || []).length}
+            {#if r.metrics && (r.metrics.procs || []).length}
               <h3 class="sub">instances</h3>
               <table>
                 <thead><tr><th>instance</th><th>t/s</th><th>cpu</th><th>rss</th><th>read</th><th>write</th></tr></thead>
@@ -186,6 +154,74 @@
                   {/each}
                 </tbody>
               </table>
+            {/if}
+          {/each}
+
+          {#if g.metrics}
+            <h3 class="sub">cpu</h3>
+            <div class="bar big"><div class="bar-fill" style="width:{g.metrics.cpu_util}%"></div></div>
+            <p class="dim">
+              {g.metrics.cpu_util.toFixed(1)}% &middot; load {g.metrics.cpu_load.map(x => x.toFixed(2)).join(' / ')}
+              {#if g.metrics.cpu_temp != null}&middot; {g.metrics.cpu_temp.toFixed(0)}&deg;C{/if}
+            </p>
+
+            <h3 class="sub">memory</h3>
+            <div class="bar big"><div class="bar-fill" style="width:{pct(g.metrics.mem_used_mb, g.metrics.mem_total_mb)}%"></div></div>
+            <p class="dim">{gb(g.metrics.mem_used_mb)} / {gb(g.metrics.mem_total_mb)} RAM &middot; swap {gb(g.metrics.swap_used_mb)}</p>
+
+            {#if (g.metrics.gpus || []).length}
+              <h3 class="sub">gpu</h3>
+              <table>
+                <thead><tr><th></th><th>util</th><th>mem</th><th>temp</th><th>power</th><th>clock</th></tr></thead>
+                <tbody>
+                  {#each g.metrics.gpus as gpus, gi (gi)}
+                    <tr>
+                      <td>{gpus.label}</td>
+                      <td>
+                        {gpus.util}%
+                        <div class="bar"><div class="bar-fill" style="width:{gpus.util}%"></div></div>
+                      </td>
+                      <td class="mono">{gb(gpus.mem_used_mb)}/{gb(gpus.mem_total_mb)}</td>
+                      <td>{gpus.temp_c != null ? gpus.temp_c.toFixed(0) + '\u00b0C' : '-'}</td>
+                      <td>{gpus.power_w != null ? gpus.power_w.toFixed(0) + 'W' : '-'}</td>
+                      <td>{gpus.clock_mhz != null ? gpus.clock_mhz + 'M' : '-'}</td>
+                    </tr>
+                  {/each}
+                </tbody>
+              </table>
+            {/if}
+
+            {#if (g.metrics.disks || []).length}
+              <h3 class="sub">disks</h3>
+              <table>
+                <thead><tr><th></th><th>used</th><th>size</th></tr></thead>
+                <tbody>
+                  {#each g.metrics.disks as d, di (di)}
+                    <tr>
+                      <td>{d.label}</td>
+                      <td>
+                        {d.pct.toFixed(0)}%
+                        <div class="bar"><div class="bar-fill" style="width:{d.pct}%"></div></div>
+                      </td>
+                      <td class="mono">{gb(d.used_mb)}/{gb(d.size_mb)}</td>
+                    </tr>
+                  {/each}
+                </tbody>
+              </table>
+              {#if (g.metrics.io || []).length}
+                <table>
+                  <thead><tr><th>disk io</th><th>read</th><th>write</th></tr></thead>
+                  <tbody>
+                    {#each g.metrics.io as o, oi (oi)}
+                      <tr>
+                        <td class="mono">{o.device}</td>
+                        <td class="mono">{mbs(o.r_mb_s)} MB/s</td>
+                        <td class="mono">{mbs(o.w_mb_s)} MB/s</td>
+                      </tr>
+                    {/each}
+                  </tbody>
+                </table>
+              {/if}
             {/if}
           {:else}
             <p class="dim">metrics not reporting.</p>
@@ -222,6 +258,41 @@
           </table>
         {/if}
       </div>
+
+      <div class="card">
+        <h2>queue <span class="dim">{queue ? queue.panels.length : 0} users waiting</span></h2>
+        {#if !queue}
+          <p class="dim">loading queue...</p>
+        {:else if queue.panels.length === 0}
+          <p class="dim">queue is empty.</p>
+        {:else}
+          {#each queue.panels as p, pi (pi)}
+            <div class="panel">
+              <div class="qhead">
+                <span class="qname">{p.name}</span>
+                <span class="qscore">priority: {p.score}</span>
+              </div>
+              {#if p.jobs.length === 0}
+                <p class="dim">no queued jobs.</p>
+              {:else}
+                <table>
+                  <thead><tr><th>tier</th><th>rank</th><th>waiting</th><th>job</th></tr></thead>
+                  <tbody>
+                    {#each p.jobs as j, ji (ji)}
+                      <tr>
+                        <td>{j.tier}</td>
+                        <td class="mono">{j.rank}</td>
+                        <td class="mono">{fmtWaiting(j.waiting_s)}</td>
+                        <td class="mono">{j.job}</td>
+                      </tr>
+                    {/each}
+                  </tbody>
+                </table>
+              {/if}
+            </div>
+          {/each}
+        {/if}
+      </div>
     </div>
 
     {#if msg}<p class="dim note">{msg}</p>{/if}
@@ -243,4 +314,7 @@
   table { width: 100%; border-collapse: collapse; }
   th, td { text-align: left; padding: 3px 8px 3px 0; vertical-align: top; }
   .mono { font-family: ui-monospace, monospace; font-size: 0.9em; }
+  .qhead { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; margin-bottom: 6px; }
+  .qname { font-family: ui-monospace, monospace; font-size: 0.95em; }
+  .qscore { color: var(--dim); font-size: 0.85em; white-space: nowrap; }
 </style>

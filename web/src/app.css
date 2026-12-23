@@ -70,7 +70,7 @@ nav a.active {
 main {
   flex: 1;
   width: 100%;
-  max-width: 1060px;
+  max-width: 1600px;
   margin: 0 auto;
   padding: 22px;
 }
@@ -100,6 +100,16 @@ main {
 
 .grid .card:nth-child(odd) {
   grid-column: 1;
+}
+
+/* fleet page: flow cards into as many columns as fit instead of a fixed two;
+   the odd-column pin above is reset so auto-fill can pack rows. */
+.grid.fleet {
+  grid-template-columns: repeat(auto-fill, minmax(460px, 1fr));
+}
+
+.grid.fleet > .card {
+  grid-column: auto;
 }
 
 h1 {
@@ -309,7 +319,8 @@ textarea:focus {
 }
 
 @media (max-width: 860px) {
-  .grid {
+  .grid,
+  .grid.fleet {
     grid-template-columns: 1fr;
   }
 

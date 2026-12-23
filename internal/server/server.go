@@ -147,6 +147,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /portal/me", s.handlePortalMe)
 	mux.HandleFunc("GET /portal/metrics", s.handlePortalMetrics)
 	mux.HandleFunc("GET /portal/fleet", s.handlePortalFleet)
+	mux.HandleFunc("GET /portal/queue", s.handlePortalQueue)
 	mux.HandleFunc("POST /portal/chat/completions", s.handlePortalChatCompletion)
 	mux.HandleFunc("POST /portal/tokens", s.handlePortalCreateToken)
 	mux.HandleFunc("POST /portal/tokens/revoke", s.handlePortalRevokeToken)
